@@ -742,8 +742,14 @@ fn serve_local_read(
     if no_clipboard {
         return;
     }
+    // A request comes from a running session's worker, so it has an input.
+    // Pass it weakly so a closed tab's channel is never held open mid-read.
+    let Some(requester) = s.input_tx.borrow().as_ref().map(|tx| tx.downgrade()) else {
+        let _ = reply.try_send(Err(std::io::Error::other("clipboard session ended")));
+        return;
+    };
     let s = s.clone();
-    clipboard_ui::read_local(mime_type, reply, move || {
+    clipboard_ui::read_local(mime_type, reply, requester, move || {
         let (active, watch) = shown();
         may_read_local(
             active.as_ref(),
