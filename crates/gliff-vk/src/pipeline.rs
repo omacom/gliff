@@ -600,8 +600,11 @@ impl Decoder {
             dec.wait(i)?;
         }
         let t_wait = t0.elapsed() - t_main - t_aux;
-        let main_img = &self.main.images[main_idx];
-        let aux_img = self.aux.as_ref().zip(aux_idx).map(|(d, i)| &d.images[i]);
+        let main_img = self.main.ensure_image(main_idx)?;
+        let aux_img = match (&mut self.aux, aux_idx) {
+            (Some(dec), Some(i)) => Some(dec.ensure_image(i)?),
+            _ => None,
+        };
         let (dst, _) = &self.outputs[idx];
         let (recombine, w, h, zoom) = (&self.recombine, self.width, self.height, self.zoom);
         // The shader fetches the whole stream size from both pictures, aux
@@ -638,10 +641,16 @@ impl Decoder {
 
 /// One H.264 stream on the client: the VA-API decoder and its output
 /// surfaces as the recombine shader sees them.
+///
+/// Surfaces are exported lazily after their first decode rather than all at
+/// once when the stream opens: stateless V4L2 drivers such as
+/// `libva-v4l2request` (Apple Video Decoder) finalize a surface's capture
+/// layout on its first decode and reject decoding into a surface that was
+/// already exported beforehand.
 struct DecodeStream {
     gpu: Arc<Gpu>,
     dec: H264Decoder,
-    images: Vec<Image>,
+    images: Vec<Option<Image>>,
     generation: u64,
 }
 
@@ -659,26 +668,29 @@ impl DecodeStream {
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<usize>> {
         let idx = self.dec.decode(access_unit)?;
         if self.dec.generation() != self.generation {
-            self.images = self
-                .dec
-                .surfaces()
-                .iter()
-                .map(|s| {
-                    let desc = s.export()?;
-                    match Image::import_nv12_planes(&self.gpu, &desc) {
-                        Ok(img) => Ok(img),
-                        Err(e) => {
-                            if desc.objects.len() == 2 && desc.planes.len() == 2 {
-                                tracing::warn!(error = %e, "separate-plane import failed; trying the combined NV12 import");
-                            }
-                            Image::import_nv12(&self.gpu, &desc, false)
-                        }
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
+            self.images = (0..self.dec.surfaces().len()).map(|_| None).collect();
             self.generation = self.dec.generation();
         }
         Ok(idx)
+    }
+
+    /// Export and import decoded surface `idx` on first use, then reuse the
+    /// cached Vulkan image on subsequent frames.
+    fn ensure_image(&mut self, idx: usize) -> Result<&Image> {
+        if self.images[idx].is_none() {
+            let desc = self.dec.surfaces()[idx].export()?;
+            let img = match Image::import_nv12_planes(&self.gpu, &desc) {
+                Ok(img) => img,
+                Err(e) => {
+                    if desc.objects.len() == 2 && desc.planes.len() == 2 {
+                        tracing::warn!(error = %e, "separate-plane import failed; trying the combined NV12 import");
+                    }
+                    Image::import_nv12(&self.gpu, &desc, false)?
+                }
+            };
+            self.images[idx] = Some(img);
+        }
+        Ok(self.images[idx].as_ref().expect("populated above"))
     }
 
     fn wait(&self, idx: usize) -> Result<()> {
@@ -686,7 +698,9 @@ impl DecodeStream {
     }
 
     fn last_image(&self) -> Option<&Image> {
-        self.dec.last_output().and_then(|i| self.images.get(i))
+        self.dec
+            .last_output()
+            .and_then(|i| self.images.get(i).and_then(Option::as_ref))
     }
 }
 
