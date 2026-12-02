@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod clipboard;
+mod microphone;
 mod notify;
 mod rate;
 mod session;
@@ -29,6 +30,9 @@ struct Cli {
     /// Serve over stdin/stdout (spawned by ssh). stdout carries the protocol.
     #[arg(long, conflicts_with = "listen")]
     stdio: bool,
+    /// Receive a 48 kHz mono microphone stream over an authenticated SSH session.
+    #[arg(long, conflicts_with_all = ["stdio", "listen"])]
+    microphone_stdio: bool,
     /// Dev only: listen on a TCP address (no auth; localhost).
     #[arg(long)]
     listen: Option<String>,
@@ -82,6 +86,10 @@ fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .init();
+
+    if cli.microphone_stdio {
+        return microphone::run();
+    }
 
     if cli.stdio {
         assert_stdout_is_free()?;

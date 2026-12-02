@@ -77,6 +77,16 @@ tiers independently, so every pairing can be tested on one machine.
   filtering, URI lists, safe paths, the send window and assembler, chunked
   transfers between two engines, the size cap, and a spooled directory
   tree).
+- **`scripts/microphone-test.py`** runs the optional microphone receiver
+  against a real PipeWire/PulseAudio session. It injects a synthetic tone with
+  a deliberate arrival delay and checks signal continuity, source cleanup
+  and restoration of the previous default. Pass an SSH receiver command
+  and `--audio-host user@host` to inspect that receiver's audio server
+  without recording a user's microphone.
+- **`scripts/microphone-failure-test.py`** exercises the real receiver with
+  isolated fake audio tools: a failed default-input query must leave the
+  device selection unchanged, and playback failure must release the lease
+  and remove the virtual source even when input remains open.
 - **`gliff-probe`** is the hardware integration harness: `protocols`,
   `outputs`, `permissions` (Hyprland settings that can block capture),
   `gpu` (the Vulkan device and the VA-API codec capabilities),

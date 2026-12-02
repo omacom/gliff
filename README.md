@@ -94,6 +94,20 @@ off it to get your own back. Press `Shift+Esc` to get your shortcuts back
 without moving the pointer. `--release-hotkey` changes that key (`ctrl+alt+q`,
 `double-escape`, or `none`).
 
+**Microphone (opt-in).** Run `gliff --microphone user@host` to forward the
+client's default microphone while the named remote picture has keyboard focus.
+Use `--microphone-source NAME` to choose a specific input source.
+The client and server both need `pactl` and the PulseAudio-compatible audio
+tools (`parec` on the client and `pacat` on the server). The microphone is
+not shared when switching tabs, releasing keyboard focus, or disconnecting.
+The remote session temporarily selects a virtual microphone and restores the
+previous default when sharing ends, unless the user changed the selection.
+Only one forwarded microphone can own that default at a time; the remote
+physical desktop and mirrored session share the same default input device. A status label
+shows whether the microphone is connecting, sharing, or unavailable.
+Audio buffering adds latency: push-to-talk applications may need a short pause
+after speaking before releasing their recording shortcut.
+
 **Clipboard.** Copy on one machine and paste on the other. A copy announces
 only its types, and the contents are sent when the other side asks for them,
 normally when you paste. A paste that takes more than a second shows its

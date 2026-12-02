@@ -82,6 +82,18 @@ Every crate with `unsafe` documents the safety requirements at each block.
   break those rules cannot absorb; the rules are at the top of
   `crates/gliff-proto/src/msg.rs`.
 
+- **Optional microphone forwarding.** The explicitly selected foreground
+  SSH session opens a second authenticated stdio channel to
+  `gliff-server --microphone-stdio`. Audio does not enter the video/control
+  framing or its queues, so an older server can reject the extra command
+  without interrupting the desktop. The receiver creates a PulseAudio
+  compatible virtual input, holds an exclusive per-user lease on the default
+  input, and restores the previous selection on EOF or normal termination.
+  The stream is 48 kHz mono signed 16-bit PCM, primed with 300 ms of audio.
+  This deliberately trades latency for continuity; the keyboard remains
+  independent of the audio clock. A hard process kill can leave the
+  PulseAudio modules behind, unlike the handled EOF and termination paths.
+
 - **Why not UDP.** Measured on 2026-09-14 between two Wi-Fi machines over
   Tailscale's direct path (MTU 1280, 330-380 Mbit/s of SSH throughput, RTT
   3-12 ms with contention spikes): a 1856x1238 Dual420 mirror ran at 58 fps

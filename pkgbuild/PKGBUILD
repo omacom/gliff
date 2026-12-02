@@ -24,7 +24,8 @@ depends=(
   'wayland'
 )
 makedepends=('cargo' 'pkgconf' 'nasm')
-optdepends=('vulkan-radeon: Vulkan compute on AMD'
+optdepends=('libpulse: optional microphone forwarding tools'
+            'vulkan-radeon: Vulkan compute on AMD'
             'vulkan-intel: Vulkan compute on Intel'
             'intel-media-driver: VA-API H.264 codec on Intel'
             'vulkan-tools: vulkaninfo for debugging'

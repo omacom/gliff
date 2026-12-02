@@ -8,6 +8,7 @@
 mod clipboard;
 mod clipboard_ui;
 mod keymap;
+mod microphone;
 mod net;
 mod paintable;
 mod recent;
@@ -54,6 +55,12 @@ struct Cli {
     /// Disable clipboard sharing in both directions for every tab.
     #[arg(long)]
     no_clipboard: bool,
+    /// Share the default microphone while the named SSH desktop has keyboard focus.
+    #[arg(long, requires = "host", conflicts_with = "connect")]
+    microphone: bool,
+    /// PulseAudio source name instead of the local default microphone.
+    #[arg(long, requires = "microphone")]
+    microphone_source: Option<String>,
     /// Dev: connect directly to a `gliff-server --listen` address. Repeat it
     /// to open a tab for each.
     #[arg(long)]
@@ -98,6 +105,8 @@ struct App {
     hint: gtk::Label,
     /// Bumped by every hint, so a newer one is not hidden by an older timer.
     hint_generation: Cell<u64>,
+    microphone: RefCell<Option<microphone::Microphone>>,
+    microphone_status: gtk::Label,
     /// The capture hint shows once per window, not on every pointer entry.
     capture_hinted: Cell<bool>,
     /// A tab per machine, to the left of the address bar.
@@ -376,10 +385,18 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     picture.set_paintable(Some(&frame));
     let video: gtk::Widget = picture.clone().upcast();
 
+    let microphone_status = gtk::Label::builder()
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Start)
+        .css_classes(["stats"])
+        .can_target(false)
+        .visible(false)
+        .build();
     let transfers = Rc::new(clipboard_ui::TransferBars::new());
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&video));
     overlay.add_overlay(&stats);
+    overlay.add_overlay(&microphone_status);
     overlay.add_overlay(transfers.widget());
     overlay.add_overlay(&status);
     overlay.add_overlay(&hint);
@@ -405,6 +422,8 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         status: status.clone(),
         hint,
         hint_generation: Cell::new(0),
+        microphone: RefCell::new(None),
+        microphone_status,
         capture_hinted: Cell::new(false),
         tabs,
         add_btn,
@@ -430,6 +449,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     });
     install_input_handlers(&ui, &video, &window, hotkey);
     install_resize_handler(&ui);
+    install_microphone(&ui);
     install_address_bar(&ui, &connect_btn);
     refresh_tabs(&ui);
 
@@ -933,6 +953,58 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
     }
     tab.add_controller(drop);
     tab
+}
+
+/// Share only with the connected, explicitly selected foreground desktop.
+fn install_microphone(ui: &Rc<App>) {
+    if !ui.cli.microphone {
+        return;
+    }
+    let weak = Rc::downgrade(ui);
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let Some(ui) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let target = active(&ui).and_then(|s| match &s.endpoint {
+            Endpoint::Ssh(target)
+                if s.connected.get()
+                    && ui.video.has_focus()
+                    && ui.window.is_active()
+                    && ui.cli.host.as_ref() == Some(&target.host) =>
+            {
+                Some(target.clone())
+            }
+            _ => None,
+        });
+        let mut mic = ui.microphone.borrow_mut();
+        if let Some(current) = mic.as_mut() {
+            if Some(&current.host) != target.as_ref().map(|t| &t.host) {
+                current.stop();
+            }
+            // A quick focus change must not open a new audio channel while
+            // the old one still owns the remote microphone.
+            if current.is_stopping() && current.ended() {
+                mic.take();
+            }
+        }
+        if mic.is_none() {
+            *mic = target.map(|target| {
+                microphone::Microphone::start(target, ui.cli.microphone_source.clone())
+            });
+        }
+        ui.microphone_status.set_visible(mic.is_some());
+        if let Some(mic) = mic.as_ref() {
+            ui.microphone_status.set_text(mic.label());
+        }
+        glib::ControlFlow::Continue
+    });
+    let weak = Rc::downgrade(ui);
+    ui.window.connect_close_request(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            ui.microphone.borrow_mut().take();
+        }
+        glib::Propagation::Proceed
+    });
 }
 
 /// Show a machine's tab: switch to its running session, retrying one whose

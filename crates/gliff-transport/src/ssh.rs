@@ -38,7 +38,21 @@ pub struct SshStream {
 /// ssh config says otherwise. stderr is inherited so server logs reach the
 /// client's terminal.
 pub fn spawn_ssh(target: &SshTarget) -> std::io::Result<SshStream> {
-    let mut cmd = ssh_command(target);
+    spawn(ssh_command(target))
+}
+
+/// Open the optional audio channel without starting a second desktop.
+pub fn spawn_microphone_ssh(target: &SshTarget) -> std::io::Result<SshStream> {
+    spawn(microphone_ssh_command(target))
+}
+
+fn microphone_ssh_command(target: &SshTarget) -> Command {
+    let mut cmd = ssh_base_command(target);
+    cmd.arg("--microphone-stdio");
+    cmd
+}
+
+fn spawn(mut cmd: Command) -> std::io::Result<SshStream> {
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::inherit());
@@ -54,6 +68,12 @@ pub fn spawn_ssh(target: &SshTarget) -> std::io::Result<SshStream> {
 }
 
 fn ssh_command(target: &SshTarget) -> Command {
+    let mut cmd = ssh_base_command(target);
+    cmd.arg("--stdio").args(&target.server_args);
+    cmd
+}
+
+fn ssh_base_command(target: &SshTarget) -> Command {
     let mut cmd = Command::new("ssh");
     cmd.arg("-T")
         .arg("-o")
@@ -67,11 +87,7 @@ fn ssh_command(target: &SshTarget) -> Command {
     if host_key_checking_is_default(target) {
         cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
     }
-    cmd.arg("--")
-        .arg(&target.host)
-        .arg(&target.server_bin)
-        .arg("--stdio")
-        .args(&target.server_args);
+    cmd.arg("--").arg(&target.host).arg(&target.server_bin);
     cmd
 }
 
@@ -97,6 +113,21 @@ fn host_key_checking_is_default(target: &SshTarget) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn microphone_channel_does_not_start_a_desktop() {
+        let mut target = SshTarget::new("user@host");
+        target.server_args.push("--headless".into());
+        let cmd = microphone_ssh_command(&target);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert!(args.ends_with(&["--", "user@host", "gliff-server", "--microphone-stdio"]));
+        assert!(!args.contains(&"--headless"));
+        assert!(!args.contains(&"--stdio"));
+    }
+
     #[test]
     fn host_cannot_supply_ssh_options() {
         let target = SshTarget::new("-oProxyCommand=touch /tmp/unwanted");
