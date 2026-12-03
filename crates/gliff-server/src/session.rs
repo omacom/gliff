@@ -129,14 +129,20 @@ where
     let ladder = Ladder::new(START_LEVEL);
     let start_fps = ladder.level().fps_cap.min(MAX_FPS);
     let fps_cmd = start_fps;
-    let on_gpu = matches!(video, VideoTier::Gpu(_));
+    let fallback_tier = match &video {
+        VideoTier::Gpu(_) => Some("GPU"),
+        VideoTier::V4l2 { .. } => Some("V4L2 M2M"),
+        VideoTier::Cpu => None,
+    };
     let started = match VideoStart::open(video, &cfg, &caps, &output, fps_cmd) {
         Ok(start) => Ok(start),
-        Err(e) if on_gpu => {
-            tracing::warn!(error = %format!("{e:#}"), "cannot start the GPU video pipeline; falling back to the CPU pipeline");
-            VideoStart::open(VideoTier::Cpu, &cfg, &caps, &output, fps_cmd)
-        }
-        Err(e) => Err(e),
+        Err(e) => match fallback_tier {
+            Some(tier) => {
+                tracing::warn!(error = %format!("{e:#}"), "cannot start the {tier} video pipeline; falling back to the CPU pipeline");
+                VideoStart::open(VideoTier::Cpu, &cfg, &caps, &output, fps_cmd)
+            }
+            None => Err(e),
+        },
     };
     let VideoStart {
         video,
@@ -166,6 +172,20 @@ where
     // The GPU tier imports the captured dmabuf, so it cannot take the wl_shm
     // ring the CPU tier falls back to when no linear dmabuf is offered.
     let allow_shm = !matches!(video, VideoTier::Gpu(_));
+    // When V4L2 has no zero-copy EGL/GLES2 converter it reads pixels on the
+    // CPU. On machines such as the Allwinner H618 a GBM dmabuf ring costs
+    // ~100-190 ms per 1080p frame to map and copy on the CPU, while wl_shm
+    // readback costs ~20 ms (at the expense of compositor CPU). When the EGL
+    // converter is active, keep dmabuf capture so both Hyprland and
+    // gliff-server stay zero-copy.
+    let v4l2_egl = matches!(&encoder, VideoEncoder::V4l2(enc) if enc.supports_dmabuf());
+    let prefer_shm = cfg.capture == CaptureMode::Auto
+        && matches!(&encoder, VideoEncoder::V4l2(enc) if !enc.supports_dmabuf());
+    if prefer_shm {
+        tracing::info!(
+            "V4L2 M2M tier (CPU conversion): preferring the wl_shm capture ring (falling back to dmabuf if unavailable)"
+        );
+    }
     let capturer = report_setup(
         &mut writer,
         start_capture(
@@ -174,6 +194,8 @@ where
             &cfg.render_node,
             cfg.capture,
             allow_shm,
+            prefer_shm,
+            !v4l2_egl,
             output.is_headless(),
             cap_tx,
         ),
@@ -1007,11 +1029,16 @@ impl Session {
         self.update_fps_cmd();
         let level = self.ladder.level();
         let chroma = self.active_chroma();
-        let want = EncoderSettings::fit_extent(
+        let mut want = EncoderSettings::fit_extent(
             ((self.base_stream.0 as f32 * level.scale) as u32).max(2) & !1,
             ((self.base_stream.1 as f32 * level.scale) as u32).max(2) & !1,
             self.encoder_max,
         );
+        if let VideoTier::V4l2 { info, render_node } = &self.video {
+            let need_64_pitch = render_node.exists()
+                && std::env::var("GLIFF_V4L2_EGL").ok().as_deref() != Some("0");
+            want = crate::v4l2::align_size(info, want, need_64_pitch);
+        }
         if want == self.stream && chroma == self.chroma {
             self.apply_rate();
             return Ok(true);
@@ -1152,6 +1179,24 @@ impl Session {
         let t0 = Instant::now();
         let encoded = match self.encoder.encode(frame, self.stream, key) {
             Ok(e) => e,
+            Err(e) if matches!(&self.encoder, VideoEncoder::V4l2(enc) if !frame.buffer.is_shm() && enc.supports_dmabuf()) =>
+            {
+                tracing::warn!(error = %format!("{e:#}"), "V4L2 zero-copy dmabuf encode failed; switching capture to wl_shm and CPU conversion");
+                if let VideoEncoder::V4l2(enc) = &mut self.encoder {
+                    enc.disable_dmabuf();
+                }
+                // A tiled dmabuf may not be CPU-mappable; switch the capture
+                // ring to wl_shm and wait for a fresh shared-memory frame.
+                self.require_shm = true;
+                self.pending = None;
+                self.last_frame = None;
+                self.refines = MAX_REFINES;
+                self.want_keyframe = true;
+                self.encode_us = 0.0;
+                self.capturer().use_shm()?;
+                self.capture_asked = true;
+                return Ok(None);
+            }
             Err(e) if matches!(self.video, VideoTier::Gpu(_)) && !self.gpu_encoded => {
                 tracing::warn!(error = %format!("{e:#}"), "the first GPU encode failed; falling back to the CPU pipeline");
                 self.fall_back_to_cpu()?;
@@ -1219,32 +1264,45 @@ impl Session {
     }
 }
 
-/// The selected video pipeline: Vulkan compute and VA-API on the GPU, or
-/// OpenH264 on the CPU for machines without them.
+/// The selected video pipeline: Vulkan compute and VA-API on the GPU, V4L2 M2M
+/// stateful hardware H.264 encoder, or OpenH264 on the CPU.
 enum VideoTier {
     Gpu(Arc<Gpu>),
+    V4l2 {
+        info: crate::v4l2::V4l2DeviceInfo,
+        render_node: PathBuf,
+    },
     Cpu,
 }
 
 impl VideoTier {
     /// Open the requested tier. In `Gpu` mode a machine without Vulkan
-    /// compute or a VA-API H.264 encoder falls back to the CPU instead of
-    /// failing; a GPU whose encoder cannot then be created falls back in
-    /// `VideoStart`, and one whose first encode fails in `encode_and_send`.
+    /// compute or a VA-API H.264 encoder tries a V4L2 M2M stateful H.264
+    /// encoder before falling back to OpenH264 on the CPU.
     fn open(mode: VideoMode, capture: CaptureMode, render_node: &std::path::Path) -> Self {
         if mode == VideoMode::Cpu {
             tracing::info!("using the CPU video pipeline as requested");
             return Self::Cpu;
         }
+        let try_v4l2 = || -> Self {
+            if let Some(info) = crate::v4l2::probe_encoder() {
+                tracing::info!(device = %info.path.display(), "using the V4L2 M2M H.264 video pipeline");
+                Self::V4l2 {
+                    info,
+                    render_node: render_node.to_path_buf(),
+                }
+            } else {
+                Self::Cpu
+            }
+        };
         if capture == CaptureMode::Shm {
-            // Only the CPU pipeline can read a wl_shm frame.
-            tracing::info!("using the CPU video pipeline for wl_shm capture");
-            return Self::Cpu;
+            tracing::info!("wl_shm capture requested; probing V4L2 M2M before CPU pipeline");
+            return try_v4l2();
         }
         if !render_node.exists() {
             // Hyper-V guests have only a display node and no render node.
-            tracing::warn!(render_node = %render_node.display(), "no render node; falling back to the CPU pipeline");
-            return Self::Cpu;
+            tracing::warn!(render_node = %render_node.display(), "no render node; probing V4L2 M2M before CPU pipeline");
+            return try_v4l2();
         }
         match Gpu::open(Some(render_node)) {
             Ok(gpu) if gpu.can_encode() => {
@@ -1258,12 +1316,12 @@ impl VideoTier {
                     .err()
                     .map(|e| e.to_string())
                     .unwrap_or_default();
-                tracing::warn!(gpu = %gpu.name, %why, "no VA-API or Vulkan Video H.264 encoder; falling back to the CPU pipeline");
-                Self::Cpu
+                tracing::warn!(gpu = %gpu.name, %why, "no VA-API or Vulkan Video H.264 encoder; probing V4L2 M2M before CPU pipeline");
+                try_v4l2()
             }
             Err(e) => {
-                tracing::warn!(error = %e, "no usable GPU; falling back to the CPU pipeline");
-                Self::Cpu
+                tracing::warn!(error = %e, "no usable GPU; probing V4L2 M2M before CPU pipeline");
+                try_v4l2()
             }
         }
     }
@@ -1271,13 +1329,14 @@ impl VideoTier {
     fn encoder_max(&self) -> Result<(u32, u32)> {
         match self {
             Self::Gpu(gpu) => Ok(Encoder::max_size(gpu)?),
+            Self::V4l2 { info, .. } => Ok(info.max_size),
             Self::Cpu => Ok(gliff_sw::Encoder::MAX_SIZE),
         }
     }
 
     fn pipeline(&self) -> VideoPipeline {
         match self {
-            Self::Gpu(_) => VideoPipeline::Gpu,
+            Self::Gpu(_) | Self::V4l2 { .. } => VideoPipeline::Gpu,
             Self::Cpu => VideoPipeline::Cpu,
         }
     }
@@ -1305,19 +1364,38 @@ impl VideoStart {
     ) -> Result<Self> {
         // The CPU tier defaults to one 4:2:0 stream: dual-stream 4:4:4
         // doubles the encode work, which the CPU pays for where the GPU
-        // does not. A preference only applies when the client advertises
-        // the mode.
-        let prefer_single =
-            cfg.low_bandwidth || (matches!(video, VideoTier::Cpu) && !cfg.full_chroma);
-        let chroma = if !caps.chroma.contains(&ChromaMode::Dual420)
-            || (prefer_single && caps.chroma.contains(&ChromaMode::Single420))
-        {
+        // does not. The V4L2 tier only produces a single 4:2:0 stream, so it
+        // restricts to `Single420` when the client supports it (otherwise
+        // failing so startup falls back to CPU).
+        let chroma = if matches!(video, VideoTier::V4l2 { .. }) {
+            anyhow::ensure!(
+                caps.chroma.contains(&ChromaMode::Single420),
+                "V4L2 encoder only supports single-stream 4:2:0 chroma"
+            );
+            if cfg.full_chroma {
+                tracing::warn!(
+                    "V4L2 encoder does not support dual-stream 4:4:4; using single-stream 4:2:0"
+                );
+            }
             ChromaMode::Single420
         } else {
-            ChromaMode::Dual420
+            let prefer_single =
+                cfg.low_bandwidth || (matches!(video, VideoTier::Cpu) && !cfg.full_chroma);
+            if !caps.chroma.contains(&ChromaMode::Dual420)
+                || (prefer_single && caps.chroma.contains(&ChromaMode::Single420))
+            {
+                ChromaMode::Single420
+            } else {
+                ChromaMode::Dual420
+            }
         };
         let encoder_max = stream_limit(video.encoder_max().context("query encoder limits")?, caps)?;
-        let stream = EncoderSettings::fit_extent(output.width, output.height, encoder_max);
+        let mut stream = EncoderSettings::fit_extent(output.width, output.height, encoder_max);
+        if let VideoTier::V4l2 { info, render_node } = &video {
+            let need_64_pitch = render_node.exists()
+                && std::env::var("GLIFF_V4L2_EGL").ok().as_deref() != Some("0");
+            stream = crate::v4l2::align_size(info, stream, need_64_pitch);
+        }
         if stream != (output.width, output.height) {
             tracing::info!(
                 width = stream.0,
@@ -1355,6 +1433,7 @@ impl VideoStart {
 
 enum VideoEncoder {
     Gpu(Box<Encoder>),
+    V4l2(Box<crate::v4l2::V4l2Encoder>),
     Cpu(Box<gliff_sw::Encoder>),
 }
 
@@ -1366,6 +1445,20 @@ impl VideoEncoder {
                 settings.clone(),
                 dual,
             )?))),
+            VideoTier::V4l2 { info, render_node } => {
+                anyhow::ensure!(
+                    !dual,
+                    "V4L2 encoder does not support dual-stream 4:4:4 chroma"
+                );
+                Ok(Self::V4l2(Box::new(crate::v4l2::V4l2Encoder::new(
+                    info,
+                    Some(render_node.as_path()),
+                    settings.width,
+                    settings.height,
+                    settings.bitrate,
+                    settings.framerate,
+                )?)))
+            }
             VideoTier::Cpu => Ok(Self::Cpu(Box::new(gliff_sw::Encoder::new(
                 gliff_sw::EncoderSettings {
                     width: settings.width,
@@ -1388,6 +1481,7 @@ impl VideoEncoder {
     fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32) {
         match self {
             Self::Gpu(enc) => enc.set_rate(bitrate, framerate, vbv_ms),
+            Self::V4l2(enc) => enc.set_rate(bitrate, framerate),
             Self::Cpu(enc) => {
                 let s = enc.settings();
                 if cpu_rebuild_due(
@@ -1440,6 +1534,36 @@ impl VideoEncoder {
                     frame.transform,
                     force_keyframe,
                 )?)
+            }
+            Self::V4l2(enc) => {
+                if !frame.buffer.is_shm() && enc.supports_dmabuf() {
+                    let buffer_key = (frame.buffer.generation << 32) | frame.buffer.index as u64;
+                    return enc.encode_dmabuf(
+                        buffer_key,
+                        &frame.buffer.info,
+                        frame.transform,
+                        force_keyframe,
+                    );
+                }
+                let t0 = Instant::now();
+                let image = frame.read_bgra()?;
+                tracing::debug!(
+                    read_us = t0.elapsed().as_micros(),
+                    "read the captured frame for V4L2"
+                );
+                let (w, h) = (stream.0 as usize, stream.1 as usize);
+                let pixels = if (image.width, image.height) == (w, h) {
+                    image.pixels
+                } else {
+                    gliff_proto::color::downscale_bgra(
+                        &image.pixels,
+                        image.width,
+                        image.height,
+                        w,
+                        h,
+                    )
+                };
+                enc.encode_bgra(&pixels, force_keyframe)
             }
             Self::Cpu(enc) => {
                 let t0 = Instant::now();
@@ -1783,18 +1907,23 @@ fn main_monitor(mons: &[hypr_ipc::Monitor]) -> Option<&hypr_ipc::Monitor> {
         .or_else(|| enabled().min_by_key(|m| (m.x, m.y)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_config(
     target: &Target,
     output: &str,
     render_node: &std::path::Path,
     capture: CaptureMode,
     allow_shm: bool,
+    prefer_shm: bool,
+    prefer_linear: bool,
     headless: bool,
 ) -> CaptureConfig {
     let mut cc = CaptureConfig::new(output.to_string());
     cc.target = target.clone();
     cc.render_node = render_node.to_path_buf();
     cc.shm_fallback = allow_shm;
+    cc.prefer_shm = prefer_shm;
+    cc.prefer_linear = prefer_linear;
     cc.mode = capture;
     cc.cursor = true;
     // One extra ring slot: the session pins the last sent frame for
@@ -1809,16 +1938,28 @@ fn capture_config(
     cc
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_capture(
     target: &Target,
     output: &str,
     render_node: &std::path::Path,
     capture: CaptureMode,
     allow_shm: bool,
+    prefer_shm: bool,
+    prefer_linear: bool,
     headless: bool,
     tx: UnboundedSender<Incoming>,
 ) -> Result<Capturer> {
-    let cc = capture_config(target, output, render_node, capture, allow_shm, headless);
+    let cc = capture_config(
+        target,
+        output,
+        render_node,
+        capture,
+        allow_shm,
+        prefer_shm,
+        prefer_linear,
+        headless,
+    );
     let sink = Box::new(move |ev: CaptureEvent| {
         let msg = match ev {
             CaptureEvent::Frame(frame) => Incoming::Frame(frame),
@@ -2043,6 +2184,8 @@ mod tests {
                 "HEADLESS-2",
                 std::path::Path::new("/dev/dri/renderD128"),
                 CaptureMode::Auto,
+                true,
+                false,
                 true,
                 headless,
             )

@@ -2,12 +2,14 @@
 //! serves it to one client over the gliff protocol. `--stdio` (spawned by ssh)
 //! or `--listen` (dev, localhost).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod clipboard;
 mod notify;
 mod rate;
 mod session;
+mod v4l2;
+mod v4l2_egl;
 mod writer;
 
 use std::path::PathBuf;
