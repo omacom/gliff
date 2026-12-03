@@ -84,7 +84,8 @@ impl Bridge {
                 serial,
                 mime_types,
                 files,
-            }) => self.on_remote_offer(serial, mime_types, files),
+                seen_server,
+            }) => self.on_remote_offer(serial, seen_server, mime_types, files),
             Some(Event::Request { id, serial, item }) => self.on_request(id, serial, item),
             None => {}
         }
@@ -93,13 +94,26 @@ impl Bridge {
     /// An event from the compositor's clipboard thread.
     pub fn on_compositor_event(&self, ev: ClipboardEvent) {
         match ev {
-            ClipboardEvent::Selection { mime_types } => self.on_selection(mime_types),
+            ClipboardEvent::Selection {
+                generation,
+                mime_types,
+            } => self.on_selection(generation, mime_types),
             ClipboardEvent::Paste { mime_type, fd } => self.on_paste(mime_type, fd),
         }
     }
 
-    fn on_remote_offer(&self, serial: u32, mime_types: Vec<String>, files: Vec<ClipboardFile>) {
+    fn on_remote_offer(
+        &self,
+        serial: u32,
+        seen_server: Option<u32>,
+        mime_types: Vec<String>,
+        files: Vec<ClipboardFile>,
+    ) {
         let advertise = local_mimes_for_offer(&mime_types, !files.is_empty());
+        let Some(c) = &self.compositor else { return };
+        if !c.offer_if_current(advertise, seen_server) {
+            return;
+        }
         let previous = std::mem::replace(
             &mut *self.remote.borrow_mut(),
             RemoteOffer {
@@ -110,9 +124,6 @@ impl Bridge {
         );
         if let Some(spool) = previous.spool {
             retire(spool);
-        }
-        if let Some(c) = &self.compositor {
-            c.offer(advertise);
         }
     }
 
@@ -166,8 +177,7 @@ impl Bridge {
         }
     }
 
-    fn on_selection(&self, mime_types: Vec<String>) {
-        let gen = self.selection_gen.get() + 1;
+    fn on_selection(&self, gen: u64, mime_types: Vec<String>) {
         self.selection_gen.set(gen);
         {
             let mut local = self.local.borrow_mut();
@@ -205,6 +215,7 @@ impl Bridge {
             let _ = transfers
                 .send(ClipboardMsg::Offer {
                     serial: gen as u32,
+                    seen_server: None,
                     mime_types: offered,
                     files: entries,
                 })
