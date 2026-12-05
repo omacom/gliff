@@ -25,6 +25,10 @@ CaptureWorker::CaptureWorker(QString outputName,
   }
 }
 
+void CaptureWorker::requestKeyframe() noexcept {
+  m_keyframeRequested.store(true, std::memory_order_release);
+}
+
 void CaptureWorker::requestStop() noexcept {
   m_stopRequested.store(true, std::memory_order_release);
   std::lock_guard lock(m_captureMutex);
@@ -61,7 +65,9 @@ void CaptureWorker::run() {
       const auto* pixels = reinterpret_cast<const std::uint8_t*>(image.pixels.constData());
       const std::span<const std::uint8_t> bgra(
           pixels, static_cast<std::size_t>(image.pixels.size()));
-      auto encoded = encoder.encode(bgra, image.stride);
+      const bool forceKeyframe =
+          m_keyframeRequested.exchange(false, std::memory_order_acq_rel);
+      auto encoded = encoder.encode(bgra, image.stride, forceKeyframe);
       if (encoded.mainStream.isEmpty()) {
         continue;
       }

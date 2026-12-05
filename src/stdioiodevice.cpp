@@ -153,11 +153,25 @@ void StdioDevice::flushOutput() {
     emit failed(errorString());
     return;
   }
-  if (m_writeOffset == m_writeBuffer.size()) {
-    m_writeBuffer.clear();
-    m_writeOffset = 0;
-    m_writeNotifier->setEnabled(false);
+  // The consumed prefix must not linger: synchronous bytesWritten handlers
+  // append new data while this loop runs, so bytesToWrite() alone does not
+  // bound the buffer. Compact on every exit from the flush path.
+  if (m_writeOffset > 0) {
+    if (m_writeOffset == m_writeBuffer.size()) {
+      m_writeBuffer.clear();
+      m_writeOffset = 0;
+      m_writeNotifier->setEnabled(false);
+    } else {
+      m_writeBuffer.remove(0, m_writeOffset);
+      m_writeOffset = 0;
+    }
   }
+}
+
+void StdioDevice::flushNow() {
+  if (m_failed) return;
+  m_writeNotifier->setEnabled(true);
+  flushOutput();
 }
 
 void StdioDevice::restoreFileFlags() noexcept {

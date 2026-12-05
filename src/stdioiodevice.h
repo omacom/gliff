@@ -19,6 +19,13 @@ class StdioDevice final : public QIODevice {
   [[nodiscard]] qint64 bytesAvailable() const override;
   [[nodiscard]] qint64 bytesToWrite() const override;
 
+  // Writes whatever the queue holds right now, so a caller about to exit can
+  // still deliver queued responses instead of dropping them.
+  void flushNow();
+
+  // True once the transport hit an unrecoverable error.
+  [[nodiscard]] bool hasFailed() const { return m_failed; }
+
  signals:
   void inputClosed();
   void failed(QString message);

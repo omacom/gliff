@@ -24,6 +24,10 @@ namespace {
 
 using namespace gliff;
 
+// Encoded frames are dropped while the SSH pipe holds more than this, so a
+// slow link sheds load instead of queueing without bound.
+constexpr qint64 kBackpressureBytes = 32 * 1024 * 1024;
+
 class StdioServer final : public QObject {
   Q_OBJECT
 
@@ -48,7 +52,7 @@ class StdioServer final : public QObject {
           std::fprintf(stderr, "gliff-server: resize failed: %s\n", error.what());
         }
       }
-      QCoreApplication::quit();
+      quitAfterDrain();
     });
     connect(&m_handshake, &ServerHandshake::helloReceived, this,
             &StdioServer::prepareSession);
@@ -56,11 +60,11 @@ class StdioServer final : public QObject {
             [this](const QString& message) {
               std::fprintf(stderr, "gliff-server: %s\n", qPrintable(message));
               stopCapture();
-              if (!m_captureThread.isRunning()) QCoreApplication::quit();
+              if (!m_captureThread.isRunning()) quitAfterDrain();
             });
     connect(&m_device, &StdioDevice::inputClosed, this, [this] {
       stopCapture();
-      if (!m_captureThread.isRunning()) QCoreApplication::quit();
+      if (!m_captureThread.isRunning()) quitAfterDrain();
     });
     connect(&m_device, &StdioDevice::failed, this,
             [this](const QString& message) {
@@ -73,6 +77,30 @@ class StdioServer final : public QObject {
   ~StdioServer() override {
     stopCapture();
     m_captureThread.wait();
+  }
+
+ private:
+  // The stdio transport writes asynchronously, so quitting the event loop
+  // straight away would discard queued responses, most visibly a handshake
+  // error. Drain first, then quit.
+  void quitAfterDrain() {
+    if (m_quitScheduled || m_device.hasFailed()) {
+      QCoreApplication::quit();
+      return;
+    }
+    if (m_device.bytesToWrite() == 0) {
+      QCoreApplication::quit();
+      return;
+    }
+    m_quitScheduled = true;
+    connect(&m_device, &QIODevice::bytesWritten, this, [this](qint64) {
+      if (m_device.bytesToWrite() == 0) QCoreApplication::quit();
+    });
+    m_device.flushNow();
+  }
+
+  void requestKeyframeIfPossible() {
+    if (m_worker) m_worker->requestKeyframe();
   }
 
  private slots:
@@ -106,6 +134,8 @@ class StdioServer final : public QObject {
                                               monitor.width, monitor.height);
       m_session = std::make_unique<ServerSession>(
           &m_handshake, &m_connection, *m_input, hello.caps, true);
+      connect(m_session.get(), &ServerSession::keyframeRequested, this,
+              &StdioServer::requestKeyframeIfPossible, Qt::QueuedConnection);
       connect(m_session.get(), &ServerSession::finished, this,
               [this] { stopCapture(); });
       connect(m_session.get(), &ServerSession::failed, this,
@@ -159,10 +189,27 @@ class StdioServer final : public QObject {
       connect(&m_captureThread, &QThread::started, worker, &CaptureWorker::run);
       connect(worker, &CaptureWorker::frameEncoded, this,
               [this](quint64 frameId, quint64 pts, EncodedVideoFrame frame) {
+                // Enqueueing is not delivery: while the transport is
+                // saturated, shed load by dropping frames and resync with a
+                // keyframe once the link recovers.
+                if (m_device.bytesToWrite() > kBackpressureBytes) {
+                  m_backpressured = true;
+                  return;
+                }
+                if (m_backpressured) {
+                  m_backpressured = false;
+                  m_worker->requestKeyframe();
+                }
                 if (m_session && !m_session->sendVideoFrame(frameId, pts, frame)) {
                   stopCapture();
                 }
-              }, Qt::BlockingQueuedConnection);
+              }, Qt::QueuedConnection);
+      connect(&m_device, &QIODevice::bytesWritten, this, [this](qint64) {
+        if (m_backpressured && m_device.bytesToWrite() < kBackpressureBytes / 2) {
+          m_backpressured = false;
+          requestKeyframeIfPossible();
+        }
+      });
       connect(worker, &CaptureWorker::failed, this, [this](const QString& message) {
         std::fprintf(stderr, "gliff-server: %s\n", qPrintable(message));
         stopCapture();
@@ -191,6 +238,8 @@ class StdioServer final : public QObject {
   std::optional<std::tuple<quint32, quint32, float>> m_pendingResize;
   QThread m_captureThread;
   CaptureWorker* m_worker = nullptr;
+  bool m_backpressured = false;
+  bool m_quitScheduled = false;
 };
 
 }  // namespace
