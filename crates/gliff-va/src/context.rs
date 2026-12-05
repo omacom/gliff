@@ -216,14 +216,19 @@ impl Buffer {
     /// Wait for the encode that writes this coded buffer and collect its
     /// bytes in segment order. Returns the data and the OR of the segment
     /// status words.
-    pub fn read_coded(&self) -> Result<(Vec<u8>, u32)> {
+    ///
+    /// Falls back to `vaSyncSurface` on `surface` when the driver does not
+    /// implement `vaSyncBuffer` (`VA_STATUS_ERROR_UNIMPLEMENTED`).
+    pub fn read_coded(&self, surface: &Surface) -> Result<(Vec<u8>, u32)> {
         // SAFETY: valid buffer id; the mapped segment list is only read while
         // mapped, and each segment's `buf` points at `size` bytes.
         unsafe {
-            check(
-                va::vaSyncBuffer(self.display.raw(), self.id, u64::MAX),
-                "vaSyncBuffer",
-            )?;
+            let sync_rc = va::vaSyncBuffer(self.display.raw(), self.id, u64::MAX);
+            if sync_rc == va::VA_STATUS_ERROR_UNIMPLEMENTED as va::VAStatus {
+                surface.sync()?;
+            } else {
+                check(sync_rc, "vaSyncBuffer")?;
+            }
             let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
             check(
                 va::vaMapBuffer(self.display.raw(), self.id, &mut ptr),
