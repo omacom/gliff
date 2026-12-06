@@ -292,7 +292,7 @@ where
                 }
                 ControlFlow::Continue(())
             }
-            ev = cap_rx.recv() => session.on_capture(ev)?,
+            ev = cap_rx.recv() => session.on_capture(ev).await?,
             report = write_reports.recv() => {
                 let elapsed = report.context("writer task ended")??;
                 // A write that took longer than a frame interval means the
@@ -768,7 +768,36 @@ impl Session {
         seen.unwrap_or(scale)
     }
 
-    fn on_capture(&mut self, ev: Option<Incoming>) -> Result<ControlFlow<()>> {
+    /// A config reload drops the monitor rule that set a headless output's
+    /// mode and every frame then mismatches; set the mode again if so.
+    async fn restore_headless_mode(&self) {
+        let (width, height, scale) = (self.output.width, self.output.height, self.output.scale);
+        let Ok(mons) = self.instance.monitors() else {
+            return;
+        };
+        let Some(m) = mons.iter().find(|m| m.name == self.output.name) else {
+            return;
+        };
+        if (m.width & !1, m.height & !1) == (width, height) {
+            return;
+        }
+        tracing::warn!(
+            width = m.width,
+            height = m.height,
+            "headless output lost its mode; restoring it"
+        );
+        match self
+            .instance
+            .set_monitor_mode(&self.output.name, width, height, 60, scale)
+        {
+            Ok(()) => {
+                self.wait_for_mode(width, height, scale).await;
+            }
+            Err(e) => tracing::warn!(error = %e, "could not restore the headless output mode"),
+        }
+    }
+
+    async fn on_capture(&mut self, ev: Option<Incoming>) -> Result<ControlFlow<()>> {
         match ev {
             Some(Incoming::Frame(image)) => {
                 if self.require_shm && !image.buffer.is_shm() {
@@ -797,6 +826,9 @@ impl Session {
                         self.want_keyframe = true;
                     }
                     tracing::info!(width = size.0, height = size.1, "mirrored output resized");
+                }
+                if self.output.is_headless() && !self.matches_output(&image) {
+                    self.restore_headless_mode().await;
                 }
                 self.pending = Some(image);
                 self.capture_asked = false;
