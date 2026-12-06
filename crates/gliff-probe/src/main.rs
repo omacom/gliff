@@ -1695,7 +1695,8 @@ fn pipeline(
         Some(gpu) => Encoder::max_size(gpu).context("encoder limits")?,
         None => gliff_sw::Encoder::MAX_SIZE,
     };
-    let (sw, sh) = EncoderSettings::fit_extent(w, h, encoder_max);
+    let width_align = gpu.as_ref().map_or(2, |gpu| Encoder::width_align(gpu));
+    let (sw, sh) = EncoderSettings::fit_extent_aligned(w, h, encoder_max, width_align);
     let scaled = (sw, sh) != (w, h);
     if scaled {
         println!(

@@ -666,6 +666,18 @@ impl Session {
             return self.fit_mirror(width, height);
         }
         let (width, height) = headless_target(width, height, scale);
+        let width_align = self.video.width_align();
+        let width = if width_align > 2 && width % width_align != 0 {
+            let aligned = (width & !(width_align - 1)).max(320);
+            let (clean_w, _) = hypr_ipc::clean_mode(aligned, height, scale);
+            if clean_w == aligned {
+                aligned
+            } else {
+                width
+            }
+        } else {
+            width
+        };
         let same_size = (width, height) == (self.output.width, self.output.height);
         let same_scale = (scale - self.output.scale).abs() < 0.01;
         if same_size && same_scale {
@@ -683,7 +695,8 @@ impl Session {
         // so the logical size is whole; wait for it and use what it chose.
         let applied = self.wait_for_mode(width, height, scale).await;
         if !same_size {
-            let base = EncoderSettings::fit_extent(width, height, self.encoder_max);
+            let base =
+                EncoderSettings::fit_extent_aligned(width, height, self.encoder_max, width_align);
             if base != (width, height) {
                 tracing::info!(
                     width = base.0,
@@ -722,10 +735,11 @@ impl Session {
     fn fit_mirror(&mut self, win_w: u32, win_h: u32) -> Result<()> {
         let (ow, oh) = (self.output.width as f64, self.output.height as f64);
         let fit = (win_w as f64 / ow).min(win_h as f64 / oh).min(1.0);
-        let base = EncoderSettings::fit_extent(
+        let base = EncoderSettings::fit_extent_aligned(
             ((ow * fit).round() as u32).max(2) & !1,
             ((oh * fit).round() as u32).max(2) & !1,
             self.encoder_max,
+            self.video.width_align(),
         );
         if base == self.base_stream {
             return Ok(());
@@ -1011,10 +1025,11 @@ impl Session {
         self.update_fps_cmd();
         let level = self.ladder.level();
         let chroma = self.active_chroma();
-        let want = EncoderSettings::fit_extent(
+        let want = EncoderSettings::fit_extent_aligned(
             ((self.base_stream.0 as f32 * level.scale) as u32).max(2) & !1,
             ((self.base_stream.1 as f32 * level.scale) as u32).max(2) & !1,
             self.encoder_max,
+            self.video.width_align(),
         );
         if want == self.stream && chroma == self.chroma {
             self.apply_rate();
@@ -1279,6 +1294,13 @@ impl VideoTier {
         }
     }
 
+    fn width_align(&self) -> u32 {
+        match self {
+            Self::Gpu(gpu) => Encoder::width_align(gpu),
+            Self::Cpu => 2,
+        }
+    }
+
     fn pipeline(&self) -> VideoPipeline {
         match self {
             Self::Gpu(_) => VideoPipeline::Gpu,
@@ -1321,7 +1343,12 @@ impl VideoStart {
             ChromaMode::Dual420
         };
         let encoder_max = stream_limit(video.encoder_max().context("query encoder limits")?, caps)?;
-        let stream = EncoderSettings::fit_extent(output.width, output.height, encoder_max);
+        let stream = EncoderSettings::fit_extent_aligned(
+            output.width,
+            output.height,
+            encoder_max,
+            video.width_align(),
+        );
         if stream != (output.width, output.height) {
             tracing::info!(
                 width = stream.0,
