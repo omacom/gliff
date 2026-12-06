@@ -262,6 +262,7 @@ where
         base_chroma: chroma,
         sent_fps_cap: start_fps,
         cursor_shape_id: 0,
+        paused: false,
     };
 
     loop {
@@ -310,7 +311,7 @@ where
             // damage, so the capture never completes; retry it once with
             // full damage.
             _ = tokio::time::sleep_until(first_frame_deadline),
-                if session.frame_id == 0 && !session.recaptured =>
+                if session.frame_id == 0 && !session.recaptured && !session.paused =>
             {
                 tracing::info!("no first frame yet; recapturing with full damage");
                 session.recaptured = true;
@@ -328,7 +329,7 @@ where
             // The guard must not test the deadline itself, or the arm would
             // disarm exactly while waiting for it.
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(session.next_send_at)),
-                if session.pending.is_some() && session.link_has_room() =>
+                if !session.paused && session.pending.is_some() && session.link_has_room() =>
             {
                 ControlFlow::Continue(())
             }
@@ -496,6 +497,9 @@ struct Session {
     /// still reaches the client.
     sent_fps_cap: u32,
     cursor_shape_id: u32,
+    /// Client requested pausing video capture/encode (e.g. inactive tab or
+    /// suspended window). Keep SSH, ping/pong, resize, and clipboard active.
+    paused: bool,
 }
 
 /// The session-wide fps ceiling; ladder levels cap below it.
@@ -570,9 +574,28 @@ impl Session {
                 self.want_keyframe = true;
                 // A still screen has no capture pending, so answer with the
                 // kept frame instead of waiting for the screen to change.
-                if self.pending.is_none() && self.last_frame.is_some() {
+                if !self.paused && self.pending.is_none() && self.last_frame.is_some() {
                     self.refines = 0;
                     self.next_refine_at = Instant::now();
+                }
+            }
+            ClientMsg::SetStreaming { paused } => {
+                if paused != self.paused {
+                    self.paused = paused;
+                    let now = Instant::now();
+                    if paused {
+                        tracing::debug!("pausing video stream");
+                        self.refines = MAX_REFINES;
+                        self.ctl.note_idle(now);
+                    } else {
+                        tracing::debug!("resuming video stream");
+                        self.want_keyframe = true;
+                        self.next_send_at = now;
+                        if self.pending.is_none() && self.last_frame.is_some() {
+                            self.refines = 0;
+                            self.next_refine_at = now;
+                        }
+                    }
                 }
             }
             ClientMsg::Key { keycode, pressed } => self.inject(InputCmd::Key {
@@ -802,6 +825,8 @@ impl Session {
                     }
                     tracing::info!(width = size.0, height = size.1, "mirrored output resized");
                 }
+                // Retain the latest captured frame even while paused so resume
+                // encodes current screen contents instead of a stale last_frame.
                 self.pending = Some(image);
                 self.capture_asked = false;
                 self.blocked_noted = false;
@@ -851,6 +876,9 @@ impl Session {
     /// Encode and queue the pending frame if the link has room and the pace
     /// slot is due, then ask the capture thread for the next one.
     fn pump_encoder(&mut self) -> Result<()> {
+        if self.paused {
+            return Ok(());
+        }
         let now = Instant::now();
         // Only a wait on the byte cap is congestion; count it once per
         // frame. A wait on the pace timer or the writer queue is not (the
@@ -950,7 +978,8 @@ impl Session {
     }
 
     fn can_refine(&self) -> bool {
-        self.pending.is_none()
+        !self.paused
+            && self.pending.is_none()
             && self.last_frame.is_some()
             && self.refines < MAX_REFINES
             && self.link_has_room()
