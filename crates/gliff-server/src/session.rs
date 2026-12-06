@@ -23,7 +23,7 @@ use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
 use gliff_transport::Framed;
 use gliff_vk::{DmabufPlane, EncodedFrame, Encoder, EncoderSettings, Gpu};
 
-use crate::rate::{cpu_rebuild_due, Ladder, LinkEstimator, RateController};
+use crate::rate::{cpu_rebuild_due, Ladder, LinkEstimator, RateController, LAN_RTT};
 use crate::writer::Writer;
 use hypr_capture::{CaptureConfig, CaptureEvent, CaptureMode, CapturedFrame, Capturer, SizeLimit};
 use hypr_input::{Axis as InAxis, Clipboard, ClipboardEvent, Input, InputCmd, InputConfig};
@@ -147,8 +147,9 @@ where
         settings,
         encoder,
     } = report_setup(&mut writer, started).await?;
-    // Pipelined behind HelloAck, never waited on: the Pong seeds the
-    // round-trip estimate, usually before the first frame ack arrives.
+    // Pipelined behind HelloAck: the Pong seeds the round-trip estimate
+    // before the first frame ack arrives.
+    let ping_sent = Instant::now();
     writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
     writer
         .write_msg(&stream_config(
@@ -161,6 +162,7 @@ where
             start_fps,
         ))
         .await?;
+    let (handshake_rtt, first_msg) = await_pong(&mut reader, ping_sent).await?;
 
     let (cap_tx, mut cap_rx) = mpsc::unbounded_channel();
     // The GPU tier imports the captured dmabuf, so it cannot take the wl_shm
@@ -217,7 +219,7 @@ where
         compositor_clipboard,
     );
 
-    let mut msg_rx = spawn_reader(reader);
+    let mut msg_rx = spawn_reader(reader, first_msg);
     let (writer, mut write_reports) = Writer::spawn(writer);
 
     capturer.request_frame().ok();
@@ -264,6 +266,15 @@ where
         cursor_shape_id: 0,
     };
 
+    // Before the first frame is coded, so it gets the start rate.
+    if let Some(rtt) = handshake_rtt {
+        session
+            .link
+            .seed_rtt(Instant::now(), rtt.as_secs_f64() * 1000.0);
+        if session.ctl.on_handshake_rtt(rtt) {
+            session.set_rate(true);
+        }
+    }
     loop {
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
@@ -387,23 +398,52 @@ enum Inbound {
     Clipboard(ClipboardMsg, Bytes),
 }
 
+/// Wait up to [`LAN_RTT`] for the answer to the handshake Ping sent at
+/// `sent`, before capture/input setup hides the wire latency. Returns the
+/// round trip, or any message that arrived ahead of the Pong.
+async fn await_pong<R>(
+    reader: &mut Framed<R>,
+    sent: Instant,
+) -> Result<(Option<Duration>, Option<ClientMsg>)>
+where
+    R: AsyncRead + Unpin,
+{
+    // `read_msg` keeps a partly read frame across a cancellation, so the
+    // timeout cannot break the framing.
+    let msg = match tokio::time::timeout(LAN_RTT, reader.read_msg::<ClientMsg>()).await {
+        Err(_) => return Ok((None, None)),
+        Ok(msg) => msg.context("read Pong")?,
+    };
+    if let ClientMsg::Pong { .. } = msg {
+        return Ok((Some(sent.elapsed()), None));
+    }
+    Ok((None, Some(msg)))
+}
+
 /// Drain the socket on its own task so a burst of input (a mouse drag) can
 /// never starve frame capture and a blocked write can never block reads.
-/// Clipboard chunks are read here so the socket stays framed.
-fn spawn_reader<R>(mut reader: Framed<R>) -> UnboundedReceiver<Inbound>
+/// Clipboard chunks are read here so the socket stays framed. `first` is a
+/// message already read, handed on ahead of the rest.
+fn spawn_reader<R>(
+    mut reader: Framed<R>,
+    mut first: Option<ClientMsg>,
+) -> UnboundedReceiver<Inbound>
 where
     R: AsyncRead + Unpin + 'static,
 {
     let (msg_tx, msg_rx) = mpsc::unbounded_channel();
     tokio::task::spawn_local(async move {
         loop {
-            let msg = match reader.read_msg::<ClientMsg>().await {
-                Ok(m) => m,
-                Err(gliff_transport::Error::Closed) => break,
-                Err(e) => {
-                    tracing::warn!(error = %e, "cannot read from the client");
-                    break;
-                }
+            let msg = match first.take() {
+                Some(m) => m,
+                None => match reader.read_msg::<ClientMsg>().await {
+                    Ok(m) => m,
+                    Err(gliff_transport::Error::Closed) => break,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot read from the client");
+                        break;
+                    }
+                },
             };
             let inbound = match msg.into_clipboard() {
                 Err(msg) => Inbound::Msg(msg),
@@ -609,6 +649,7 @@ impl Session {
                 Vec::new(),
             ),
             ClientMsg::Pong { t } => {
+                // A Pong the handshake wait did not read only seeds the estimate.
                 let rtt_ms = now_ms().saturating_sub(t) as f64;
                 self.link.seed_rtt(Instant::now(), rtt_ms);
             }
@@ -1081,12 +1122,16 @@ impl Session {
     /// Program the encoder with the current target at the commanded cadence,
     /// so bits per frame match the frames that really leave.
     fn apply_rate(&mut self) {
+        self.set_rate(false);
+    }
+
+    fn set_rate(&mut self, force_cpu: bool) {
         let bitrate = self.ctl.stream_bitrate();
         let vbv = self.ctl.vbv_ms(self.fps_cmd);
         self.settings.bitrate = bitrate;
         self.settings.framerate = self.fps_cmd;
         self.settings.vbv_ms = vbv;
-        self.encoder.set_rate(bitrate, self.fps_cmd, vbv);
+        self.encoder.set_rate(bitrate, self.fps_cmd, vbv, force_cpu);
     }
 
     /// Refit the stream for CPU encoding and notify the client before its
@@ -1384,17 +1429,20 @@ impl VideoEncoder {
     /// also cannot change its rate live — every change re-creates the
     /// encoders and costs a keyframe — so `cpu_rebuild_due` paces the
     /// rebuilds: a congestion cut at once, other moves only when large and
-    /// at most every two seconds.
-    fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32) {
+    /// at most every two seconds. `force_cpu` bypasses that pacing before
+    /// the first frame is encoded.
+    fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32, force_cpu: bool) {
         match self {
             Self::Gpu(enc) => enc.set_rate(bitrate, framerate, vbv_ms),
             Self::Cpu(enc) => {
                 let s = enc.settings();
-                if cpu_rebuild_due(
-                    (s.bitrate, s.framerate),
-                    (bitrate, framerate),
-                    enc.rebuilt_at().elapsed(),
-                ) {
+                if force_cpu
+                    || cpu_rebuild_due(
+                        (s.bitrate, s.framerate),
+                        (bitrate, framerate),
+                        enc.rebuilt_at().elapsed(),
+                    )
+                {
                     enc.set_rate(bitrate, framerate);
                 }
             }
@@ -1905,6 +1953,75 @@ fn stream_limit(encoder: (u32, u32), caps: &ClientCaps) -> Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_prompt_pong_measures_the_round_trip() {
+        let (server, client) = tokio::io::duplex(4096);
+        let mut reader = Framed::new(server);
+        let mut client = Framed::new(client);
+        // Nothing within the wait: no round trip, nothing consumed.
+        let (rtt, first) = await_pong(&mut reader, Instant::now()).await.unwrap();
+        assert!(rtt.is_none() && first.is_none());
+
+        let sent = Instant::now();
+        client.write_msg(&ClientMsg::Pong { t: 1 }).await.unwrap();
+        let (rtt, first) = await_pong(&mut reader, sent).await.unwrap();
+        assert!(rtt.is_some_and(|d| d <= LAN_RTT));
+        assert!(first.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_message_ahead_of_the_pong_keeps_its_place() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (server, client) = tokio::io::duplex(4096);
+                let mut reader = Framed::new(server);
+                let mut client = Framed::new(client);
+                client.write_msg(&ClientMsg::RequestKeyframe).await.unwrap();
+                client.write_msg(&ClientMsg::Pong { t: 3 }).await.unwrap();
+                let (rtt, first) = await_pong(&mut reader, Instant::now()).await.unwrap();
+                assert!(rtt.is_none());
+                let mut rx = spawn_reader(reader, first);
+                let mut got = Vec::new();
+                for _ in 0..2 {
+                    let Some(Inbound::Msg(msg)) = rx.recv().await else {
+                        panic!("no message");
+                    };
+                    got.push(msg);
+                }
+                assert_eq!(got, [ClientMsg::RequestKeyframe, ClientMsg::Pong { t: 3 }]);
+            })
+            .await;
+    }
+
+    #[test]
+    fn cpu_encoder_applies_startup_rate_without_rebuild_delay() {
+        let mut enc = VideoEncoder::Cpu(Box::new(
+            gliff_sw::Encoder::new(
+                gliff_sw::EncoderSettings {
+                    width: 640,
+                    height: 360,
+                    bitrate: 3_000_000,
+                    framerate: 30,
+                },
+                false,
+            )
+            .unwrap(),
+        ));
+        // Normal pacing blocks an immediate upward rebuild right after creation.
+        enc.set_rate(12_000_000, 30, 500, false);
+        let VideoEncoder::Cpu(sw) = &enc else {
+            unreachable!()
+        };
+        assert_eq!(sw.settings().bitrate, 3_000_000);
+        // Before frame 0, `force_cpu` applies the LAN startup rate right away.
+        enc.set_rate(12_000_000, 30, 500, true);
+        let VideoEncoder::Cpu(sw) = &enc else {
+            unreachable!()
+        };
+        assert_eq!(sw.settings().bitrate, 12_000_000);
+    }
+
     #[test]
     fn slow_dpms_ipc_does_not_block_the_streaming_runtime() {
         let (started, ready) = std::sync::mpsc::channel();

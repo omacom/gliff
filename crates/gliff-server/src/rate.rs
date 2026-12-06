@@ -516,6 +516,9 @@ pub struct RateController {
     /// Set by `--bitrate`: an upper cap the target never exceeds.
     fixed_cap: Option<u32>,
     slow_start: bool,
+    /// The handshake round trip put the client on the local network: the
+    /// start rate and buffer window no longer assume a slow link.
+    lan_start: bool,
     started: Option<Instant>,
     startup_idle_since: Option<Instant>,
     last_congestion: Option<Instant>,
@@ -540,6 +543,9 @@ pub const MAX_BPP: f64 = 0.1;
 pub const MIN_BPP: f64 = 0.005;
 pub const FLOOR_BPP: f64 = 0.03;
 const INITIAL_BPS: u32 = 3_000_000;
+/// A handshake round trip at or under this puts the client on the local
+/// network, ruling out the slow access links `INITIAL_BPS` is cautious for.
+pub const LAN_RTT: Duration = Duration::from_millis(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONGESTION_RECENCY: Duration = Duration::from_secs(2);
 
@@ -552,6 +558,7 @@ impl RateController {
             target: 0,
             fixed_cap,
             slow_start: true,
+            lan_start: false,
             started: None,
             startup_idle_since: None,
             last_congestion: None,
@@ -630,15 +637,38 @@ impl RateController {
         }
     }
 
+    /// Called once, before the first frame, with the handshake round trip.
+    /// On a local network (`rtt <= LAN_RTT`) this lifts the start rate to
+    /// half the ceiling and unlocks the budget-sized buffer window; returns
+    /// true when the encoder needs the new rate and window.
+    pub fn on_handshake_rtt(&mut self, rtt: Duration) -> bool {
+        debug_assert!(!self.got_ack);
+        if rtt > LAN_RTT {
+            return false;
+        }
+        self.lan_start = true;
+        let next = (self.effective_max() / 2).max(self.target);
+        tracing::info!(
+            rtt_ms = rtt.as_secs_f64() * 1000.0,
+            from = self.target,
+            to = next,
+            "local-network start"
+        );
+        self.target = next;
+        true
+    }
+
     /// Per-stream bits available for one frame at this pace.
     pub fn budget_per_frame(&self, fps_cmd: u32) -> u32 {
         self.target / (self.streams * fps_cmd.max(1))
     }
 
     /// The rate-control buffer window: small when the budget is tight or
-    /// nothing is known yet, so one keyframe cannot stall a slow link.
+    /// nothing is known yet, so one keyframe cannot stall a slow link. A
+    /// local-network start sizes it by the budget from the first frame:
+    /// the link can take the keyframe the larger window allows.
     pub fn vbv_ms(&self, fps_cmd: u32) -> u32 {
-        if !self.got_ack {
+        if !self.got_ack && !self.lan_start {
             250
         } else if self.budget_per_frame(fps_cmd) < 2 * self.floor_bpf {
             100
@@ -856,6 +886,12 @@ mod tests {
                 frame_id: 0,
                 pending_acks: VecDeque::new(),
             }
+        }
+
+        /// The handshake ping came back after `rtt`, before any frame.
+        fn handshake(&mut self, rtt: Duration) -> bool {
+            self.link.seed_rtt(self.now, rtt.as_secs_f64() * 1000.0);
+            self.ctl.on_handshake_rtt(rtt)
         }
 
         /// Run at 1 ms steps: pace `fps`, frame size from the target, ack
@@ -1256,6 +1292,74 @@ mod tests {
             recovered > low * 1.5,
             "recovered only {low} -> {recovered} in 10 s of quiet"
         );
+    }
+
+    #[test]
+    fn a_lan_handshake_starts_with_a_sharp_first_frame() {
+        // 1080p Dual420 at the 30 fps start level: the default start rate
+        // sits below the per-frame floor; a LAN ping lifts it before frame 0.
+        let mut ctl = RateController::new(1920 * 1080, 2, 60, None);
+        assert!(ctl.budget_per_frame(30) < ctl.floor_bpf);
+
+        assert!(ctl.on_handshake_rtt(Duration::from_micros(1500)));
+        assert_eq!(ctl.target(), ctl.effective_max() / 2);
+        assert!(ctl.is_slow_start());
+        assert_eq!(ctl.vbv_ms(30), 500);
+        assert!(ctl.budget_per_frame(30) >= 2 * ctl.floor_bpf);
+    }
+
+    #[test]
+    fn a_wan_handshake_keeps_the_cautious_start() {
+        for rtt in [Duration::from_micros(5100), Duration::from_millis(70)] {
+            let mut ctl = RateController::new(1920 * 1080, 2, 60, None);
+            assert!(!ctl.on_handshake_rtt(rtt), "rtt {rtt:?}");
+            assert_eq!(ctl.target(), INITIAL_BPS, "rtt {rtt:?}");
+            assert_eq!(ctl.vbv_ms(30), 250, "rtt {rtt:?}");
+        }
+    }
+
+    #[test]
+    fn a_lan_start_respects_the_caps() {
+        // 4K starts at half the 80 Mbit/s ceiling.
+        let mut ctl = RateController::new(3840 * 2160, 2, 60, None);
+        assert!(ctl.on_handshake_rtt(Duration::from_millis(1)));
+        assert_eq!(ctl.target(), 40_000_000);
+        // `--bitrate` stays a ceiling and never gets lowered below target.
+        let mut ctl = RateController::new(1920 * 1080, 2, 60, Some(2_000_000));
+        assert!(ctl.on_handshake_rtt(Duration::from_millis(1)));
+        assert_eq!(ctl.target(), 2_000_000);
+        assert_eq!(ctl.vbv_ms(30), 100);
+        let mut ctl = RateController::new(1920 * 1080, 2, 60, Some(8_000_000));
+        assert!(ctl.on_handshake_rtt(Duration::from_millis(1)));
+        assert_eq!(ctl.target(), 4_000_000);
+    }
+
+    #[test]
+    fn a_lan_start_holds_on_a_fast_link() {
+        let mut sim = Sim::new(1920 * 1080, 2, 60);
+        assert!(sim.handshake(Duration::from_micros(1500)));
+        let start = sim.ctl.target();
+        sim.run(1.0, 30, 1.5, 300e6);
+        assert!(
+            sim.ctl.target() >= start,
+            "target fell to {} from {start}",
+            sim.ctl.target()
+        );
+        assert!(!sim.ctl.congested_recently(sim.now));
+        assert!(sim.ladder.index() <= 1, "level {}", sim.ladder.index());
+    }
+
+    #[test]
+    fn a_short_ping_on_a_slow_link_still_cuts() {
+        // A few-ms ping over a link that cannot carry the start rate
+        // (weak Wi-Fi, powerline): queueing must cut it as in any start.
+        let mut sim = Sim::new(2560 * 1440, 2, 60);
+        assert!(sim.handshake(Duration::from_millis(2)));
+        assert!(sim.ctl.target() > 10_000_000);
+        sim.run(8.0, 30, 2.0, 4e6);
+        assert!(sim.ladder.index() >= 2, "level {}", sim.ladder.index());
+        assert!(sim.ctl.target() < 6_000_000, "target {}", sim.ctl.target());
+        assert_eq!(sim.ctl.vbv_ms(15), 100);
     }
 
     #[test]

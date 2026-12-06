@@ -172,8 +172,11 @@ Every crate with `unsafe` documents the safety requirements at each block.
   3 Mbit/s, double per completed flight in slow start, grow ~8%/s or jump to
   0.85x the delivered rate, and cut to 0.85x the recent delivered rate only
   after two consecutive evaluations of sustained queueing while blocked —
-  one TCP loss-recovery stall never cuts. A future UDP transport feeds the
-  same estimator inputs (bytes sent, acks, a blocked marker).
+  one TCP loss-recovery stall never cuts. A handshake ping answered within
+  5 ms (a local network) starts at half the ceiling with the full 500 ms
+  window instead: from 3 Mbit/s a desktop's first keyframe is a blur that a
+  still screen never sends enough to refine. A future UDP transport feeds
+  the same estimator inputs (bytes sent, acks, a blocked marker).
   Above the controller a ladder of seven levels degrades frame rate first
   (60, 30, 15 fps), then drops the auxiliary chroma stream, then falls to
   10 fps, then halves the resolution, with 5 fps as the floor; the level is
