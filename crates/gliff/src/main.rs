@@ -1123,6 +1123,10 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
     if s.connected.replace(false) {
         refresh_tabs(ui);
         sync_capture(ui);
+        // A fullscreen window would keep the whole screen on a dead stream.
+        if is_active(ui, s) {
+            ui.window.unfullscreen();
+        }
     }
     s.last_frame.borrow_mut().take();
     s.stream_size.set((0, 0));
