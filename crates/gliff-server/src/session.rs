@@ -45,6 +45,8 @@ pub struct Config {
     pub full_chroma: bool,
     /// What the capture ring is made of; `Shm` implies the CPU tier.
     pub capture: CaptureMode,
+    /// Session-wide frame-rate ceiling (5 to 240, default 60).
+    pub max_fps: u32,
 }
 
 /// Events from the capture thread.
@@ -127,7 +129,6 @@ where
     .await?;
     tracing::info!(output = %output.name, output.width, output.height, headless = output.is_headless(), "session output ready");
 
-    let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
     let codec = Codec::H264;
     writer
         .write_msg(&ServerMsg::HelloAck {
@@ -145,46 +146,50 @@ where
             features: features(),
         })
         .await?;
-    let ladder = Ladder::new(START_LEVEL);
-    let start_fps = ladder.level().fps_cap.min(MAX_FPS);
+    let max_fps = cfg.max_fps;
+    let ladder = Ladder::for_max_fps(max_fps);
+    let start_fps = ladder.level().fps_cap.min(max_fps);
     let fps_cmd = start_fps;
-    let on_gpu = matches!(video, VideoTier::Gpu(_));
-    let started = match VideoStart::open(video, &cfg, &caps, &output, fps_cmd) {
-        Ok(start) => Ok(start),
-        Err(e) if on_gpu => {
-            tracing::warn!(error = %format!("{e:#}"), "cannot start the GPU video pipeline; falling back to the CPU pipeline");
-            VideoStart::open(VideoTier::Cpu, &cfg, &caps, &output, fps_cmd)
-        }
-        Err(e) => Err(e),
-    };
-    let VideoStart {
-        video,
-        chroma,
-        stream,
-        encoder_max,
-        ctl,
-        settings,
+    let (enc_ev_tx, mut enc_ev_rx) = mpsc::unbounded_channel();
+    let started = EncoderWorker::start(
+        WorkerStart {
+            video_mode: cfg.video,
+            capture_mode: cfg.capture,
+            render_node: cfg.render_node.clone(),
+            low_bandwidth: cfg.low_bandwidth,
+            full_chroma: cfg.full_chroma,
+            bitrate: cfg.bitrate,
+            max_fps,
+            caps: caps.clone(),
+            output_size: (output.width, output.height),
+            start_fps,
+        },
+        enc_ev_tx,
+    );
+    let (
         encoder,
-    } = report_setup(&mut writer, shutdown.as_mut(), started).await?;
+        WorkerReady {
+            pipeline,
+            chroma,
+            stream,
+            encoder_max,
+            ctl,
+            settings,
+        },
+    ) = report_setup(&mut writer, shutdown.as_mut(), started).await?;
     // Pipelined behind HelloAck, never waited on: the Pong seeds the
     // round-trip estimate, usually before the first frame ack arrives.
     writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
     writer
         .write_msg(&stream_config(
-            codec,
-            chroma,
-            video.pipeline(),
-            &output,
-            stream,
-            stream,
-            start_fps,
+            codec, chroma, pipeline, &output, stream, stream, start_fps,
         ))
         .await?;
 
     let (cap_tx, mut cap_rx) = mpsc::unbounded_channel();
     // The GPU tier imports the captured dmabuf, so it cannot take the wl_shm
     // ring the CPU tier falls back to when no linear dmabuf is offered.
-    let allow_shm = !matches!(video, VideoTier::Gpu(_));
+    let allow_shm = pipeline != VideoPipeline::Gpu;
     let capturer = report_setup(
         &mut writer,
         shutdown.as_mut(),
@@ -251,7 +256,9 @@ where
     let mut clip_open = true;
     let mut session = Session {
         writer,
-        video,
+        pipeline,
+        encoder,
+        frames: FrameQueue::new(Instant::now()),
         instance,
         output: ServedOutput {
             output,
@@ -260,7 +267,6 @@ where
         },
         stream,
         encoder_max,
-        gpu_encoded: false,
         require_shm: false,
         client_extent: (caps.max_width, caps.max_height),
         caps,
@@ -269,18 +275,13 @@ where
         codec,
         chroma,
         settings,
-        encoder,
-        pending: None,
         capture_asked: true,
         blocked_noted: false,
         frame_id: 0,
-        want_keyframe: true,
+        max_fps,
         fps_cmd,
         encode_us: 0.0,
         next_send_at: Instant::now(),
-        last_frame: None,
-        refines: MAX_REFINES,
-        next_refine_at: Instant::now(),
         recaptured: false,
         ladder,
         base_stream: stream,
@@ -331,6 +332,7 @@ where
                 ControlFlow::Continue(())
             }
             ev = cap_rx.recv() => session.on_capture(ev)?,
+            ev = enc_ev_rx.recv() => session.on_encode_event(ev)?,
             report = write_reports.recv() => {
                 let elapsed = report.context("writer task ended")??;
                 // A write that took longer than a frame interval means the
@@ -344,7 +346,7 @@ where
             // damage, so the capture never completes; retry it once with
             // full damage.
             _ = tokio::time::sleep_until(first_frame_deadline),
-                if session.frame_id == 0 && !session.recaptured =>
+                if session.frame_id == 0 && !session.frames.in_flight && !session.recaptured =>
             {
                 tracing::info!("no first frame yet; recapturing with full damage");
                 session.recaptured = true;
@@ -362,7 +364,7 @@ where
             // The guard must not test the deadline itself, or the arm would
             // disarm exactly while waiting for it.
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(session.next_send_at)),
-                if session.pending.is_some() && session.link_has_room() =>
+                if !session.frames.in_flight && session.frames.pending.is_some() && session.link_has_room() =>
             {
                 ControlFlow::Continue(())
             }
@@ -486,9 +488,166 @@ where
     msg_rx
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncodeOutcome {
+    Send,
+    Superseded,
+}
+
+struct FrameQueue<F> {
+    /// The newest captured frame not yet encoded.
+    pending: Option<F>,
+    /// The last frame that went out, kept for still-picture refinement and
+    /// for the keyframe after a ladder step on a static screen. It pins one
+    /// capture ring slot, which the ring's extra buffer pays for.
+    last_frame: Option<F>,
+    in_flight: bool,
+    generation: u64,
+    want_keyframe: bool,
+    /// Refinement passes spent on `last_frame`.
+    refines: u8,
+    next_refine_at: Instant,
+}
+
+impl<F> FrameQueue<F> {
+    fn new(now: Instant) -> Self {
+        Self {
+            pending: None,
+            last_frame: None,
+            in_flight: false,
+            generation: 0,
+            want_keyframe: true,
+            refines: MAX_REFINES,
+            next_refine_at: now,
+        }
+    }
+
+    fn on_capture(&mut self, frame: F) {
+        self.pending = Some(frame);
+    }
+
+    fn schedule_keyframe_now(&mut self, now: Instant) {
+        if self.want_keyframe && self.pending.is_none() && self.last_frame.is_some() {
+            self.refines = 0;
+            self.next_refine_at = now;
+        }
+    }
+
+    fn on_request_keyframe(&mut self, now: Instant) {
+        self.want_keyframe = true;
+        // A still screen has no capture pending, so answer with the
+        // kept frame instead of waiting for the screen to change.
+        self.schedule_keyframe_now(now);
+    }
+
+    fn on_reconfigured(&mut self, now: Instant) {
+        self.generation += 1;
+        // `pending` stays: a captured frame is output-sized, and a
+        // ladder change does not touch the output. Dropping it here
+        // would freeze the screen on its previous content whenever a
+        // step lands just before the screen goes still (the pump's
+        // matches_output check handles real output changes).
+        self.want_keyframe = true;
+        // The kept still frame produces the new config's keyframe at
+        // once, even when nothing changes on screen.
+        self.refines = 0;
+        self.next_refine_at = now;
+    }
+
+    fn clear_for_shm_fallback(&mut self) {
+        self.pending = None;
+        self.last_frame = None;
+        self.refines = MAX_REFINES;
+        self.want_keyframe = true;
+    }
+
+    fn can_refine(&self) -> bool {
+        !self.in_flight
+            && self.pending.is_none()
+            && self.last_frame.is_some()
+            && self.refines < MAX_REFINES
+    }
+
+    fn take_ready(
+        &mut self,
+        now: Instant,
+        matches_output: impl Fn(&F) -> bool,
+    ) -> Option<(F, bool)> {
+        if self.in_flight {
+            return None;
+        }
+        if let Some(frame) = self.pending.take() {
+            // A frame captured before a resize took effect is stale.
+            if matches_output(&frame) {
+                return Some((frame, false));
+            }
+        } else if now >= self.next_refine_at && self.refines < MAX_REFINES {
+            // Re-encode the same buffer (import-cache hit) so a frame that
+            // arrived soft under a low budget converges to sharp while
+            // nothing changes on screen.
+            if let Some(frame) = self.last_frame.take() {
+                if matches_output(&frame) {
+                    return Some((frame, true));
+                }
+            }
+        }
+        None
+    }
+
+    fn begin_encode(&mut self) -> (bool, u64) {
+        let force_keyframe = std::mem::take(&mut self.want_keyframe);
+        self.in_flight = true;
+        (force_keyframe, self.generation)
+    }
+
+    fn on_encoded(
+        &mut self,
+        frame: F,
+        is_refine: bool,
+        generation: u64,
+        keep: bool,
+        converged: bool,
+        now: Instant,
+    ) -> EncodeOutcome {
+        self.in_flight = false;
+        if generation != self.generation {
+            if keep {
+                if !is_refine && self.pending.is_none() {
+                    self.pending = Some(frame);
+                } else if self.last_frame.is_none() {
+                    self.last_frame = Some(frame);
+                }
+            }
+            self.schedule_keyframe_now(now);
+            return EncodeOutcome::Superseded;
+        }
+        if is_refine {
+            self.refines += 1;
+            self.next_refine_at = now + REFINE_EVERY;
+            if converged {
+                // Converged: keep the frame for ladder steps, stop spending
+                // link on it.
+                self.refines = MAX_REFINES;
+            }
+        } else {
+            self.refines = 0;
+            self.next_refine_at = now + REFINE_EVERY;
+        }
+        if keep {
+            // Keep the frame: an idle link refines the still picture toward
+            // sharp, and a ladder step re-keyframes it at once.
+            self.last_frame = Some(frame);
+        }
+        self.schedule_keyframe_now(now);
+        EncodeOutcome::Send
+    }
+}
+
 struct Session {
     writer: Writer,
-    video: VideoTier,
+    pipeline: VideoPipeline,
+    encoder: EncoderWorker,
+    frames: FrameQueue<CapturedFrame>,
     instance: hypr_ipc::Instance,
     output: ServedOutput<SessionOutput, Capturer, Input>,
     /// Encoded size. Equals the output size, except for a mirrored screen
@@ -497,9 +656,6 @@ struct Session {
     stream: (u32, u32),
     /// The largest size the encoder accepts.
     encoder_max: (u32, u32),
-    /// A GPU encode has succeeded, so a later failure is not a broken
-    /// driver path to fall back from.
-    gpu_encoded: bool,
     /// The CPU fallback has asked for a new ring; reject queued dmabuf frames.
     require_shm: bool,
     caps: ClientCaps,
@@ -511,15 +667,12 @@ struct Session {
     codec: Codec,
     chroma: ChromaMode,
     settings: EncoderSettings,
-    encoder: VideoEncoder,
-    /// The newest captured frame not yet encoded.
-    pending: Option<CapturedFrame>,
     capture_asked: bool,
     /// The pending frame has already counted as blocked for the rate
     /// controller.
     blocked_noted: bool,
     frame_id: u64,
-    want_keyframe: bool,
+    max_fps: u32,
     /// The one commanded cadence: the pace timer and the encoder's
     /// programmed frame rate both use it.
     fps_cmd: u32,
@@ -527,13 +680,6 @@ struct Session {
     encode_us: f64,
     /// The pace slot for the next frame.
     next_send_at: Instant,
-    /// The last frame that went out, kept for still-picture refinement and
-    /// for the keyframe after a ladder step on a static screen. It pins one
-    /// capture ring slot, which the ring's extra buffer pays for.
-    last_frame: Option<CapturedFrame>,
-    /// Refinement passes spent on `last_frame`.
-    refines: u8,
-    next_refine_at: Instant,
     /// The one-shot first-frame recapture has fired.
     recaptured: bool,
     /// Quality levels the link rate picks from: fps first, then chroma,
@@ -551,8 +697,6 @@ struct Session {
     cursor_shape_id: u32,
 }
 
-/// The session-wide fps ceiling; ladder levels cap below it.
-const MAX_FPS: u32 = 60;
 /// Still-picture refinement: at most this many re-encodes of an unchanged
 /// frame, at least this far apart.
 const MAX_REFINES: u8 = 8;
@@ -563,9 +707,6 @@ const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
 /// How long a session the host ends waits for the client to take the notice,
 /// so a dead link cannot hold the exit.
 const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
-/// The starting ladder level: 30 fps, full quality. It halves the first
-/// burst against level 0 while the controller measures available capacity.
-const START_LEVEL: usize = 1;
 
 impl Session {
     async fn on_client_msg(&mut self, msg: ClientMsg) -> Result<ControlFlow<()>> {
@@ -591,7 +732,7 @@ impl Session {
                     );
                     self.apply_rate();
                 }
-                if self.pending.is_none() && self.link.inflight_bytes() == 0 {
+                if self.frames.pending.is_none() && self.link.inflight_bytes() == 0 {
                     self.ctl.note_idle(now);
                 }
                 let dual = self.base_chroma == ChromaMode::Dual420;
@@ -605,7 +746,7 @@ impl Session {
                     pixels,
                     dual,
                     can_drop_aux,
-                    MAX_FPS,
+                    self.max_fps,
                 ) {
                     tracing::info!(
                         level,
@@ -623,13 +764,7 @@ impl Session {
                 }
             }
             ClientMsg::RequestKeyframe => {
-                self.want_keyframe = true;
-                // A still screen has no capture pending, so answer with the
-                // kept frame instead of waiting for the screen to change.
-                if self.pending.is_none() && self.last_frame.is_some() {
-                    self.refines = 0;
-                    self.next_refine_at = Instant::now();
-                }
+                self.frames.on_request_keyframe(Instant::now());
             }
             ClientMsg::Key { keycode, pressed } => self.inject(InputCmd::Key {
                 code: keycode,
@@ -732,10 +867,14 @@ impl Session {
             return Ok(());
         }
         tracing::info!(width, height, scale, "resizing headless output");
-        if let Err(e) = self
-            .instance
-            .set_monitor_mode(&self.output.name, width, height, 60, scale)
-        {
+        if let Err(e) = set_headless_mode(
+            &self.instance,
+            &self.output.name,
+            width,
+            height,
+            self.max_fps,
+            scale,
+        ) {
             tracing::warn!(error = %e, "could not resize the headless output");
             return Ok(());
         }
@@ -762,9 +901,15 @@ impl Session {
                 self.output.width = old_w;
                 self.output.height = old_h;
                 let s = self.output.scale;
-                self.instance
-                    .set_monitor_mode(&self.output.name, old_w, old_h, 60, s)
-                    .ok();
+                set_headless_mode(
+                    &self.instance,
+                    &self.output.name,
+                    old_w,
+                    old_h,
+                    self.max_fps,
+                    s,
+                )
+                .ok();
                 self.wait_for_mode(old_w, old_h, s).await;
                 self.inject(self.output.logical_extent());
                 return Ok(());
@@ -854,13 +999,14 @@ impl Session {
                         // effective scale) changed: tell the client and
                         // restart from a keyframe.
                         self.send_config();
-                        self.want_keyframe = true;
+                        self.frames.want_keyframe = true;
                     }
                     tracing::info!(width = size.0, height = size.1, "mirrored output resized");
                 }
-                self.pending = Some(image);
-                self.capture_asked = false;
+                self.frames.on_capture(image);
                 self.blocked_noted = false;
+                self.capturer().request_frame().ok();
+                self.capture_asked = true;
             }
             Some(Incoming::Cursor {
                 width,
@@ -904,14 +1050,12 @@ impl Session {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Encode and queue the pending frame if the link has room and the pace
-    /// slot is due, then ask the capture thread for the next one.
     fn pump_encoder(&mut self) -> Result<()> {
         let now = Instant::now();
         // Only a wait on the byte cap is congestion; count it once per
         // frame. A wait on the pace timer or the writer queue is not (the
         // writer has its own report-duration signal).
-        if self.pending.is_some()
+        if self.frames.pending.is_some()
             && !self.blocked_noted
             && self.writer.video_ready()
             && !self.byte_cap_has_room(now)
@@ -920,39 +1064,11 @@ impl Session {
             self.blocked_noted = true;
         }
         if self.link_has_room() && now >= self.next_send_at {
-            if let Some(frame) = self.pending.take() {
-                // A frame captured before a resize took effect is stale.
-                if self.matches_output(&frame) {
-                    if self.encode_and_send(&frame, false)?.is_none() {
-                        return Ok(());
-                    }
-                    // Keep the frame: an idle link refines the still picture
-                    // toward sharp, and a ladder step re-keyframes it at once.
-                    self.last_frame = Some(frame);
-                    self.refines = 0;
-                    self.next_refine_at = now + REFINE_EVERY;
-                }
-            } else if now >= self.next_refine_at && self.refines < MAX_REFINES {
-                if let Some(frame) = self.last_frame.take() {
-                    if self.matches_output(&frame) {
-                        // Re-encode the same buffer (import-cache hit) so a
-                        // frame that arrived soft under a low budget
-                        // converges to sharp while nothing changes on screen.
-                        let Some(bytes) = self.encode_and_send(&frame, true)? else {
-                            return Ok(());
-                        };
-                        self.refines += 1;
-                        self.next_refine_at = now + REFINE_EVERY;
-                        if (bytes as f64) < self.refined_done_bytes() {
-                            // Converged: keep the frame for ladder steps,
-                            // stop spending link on it.
-                            self.refines = MAX_REFINES;
-                        } else {
-                            tracing::debug!(bytes, n = self.refines, "refined still frame");
-                        }
-                        self.last_frame = Some(frame);
-                    }
-                }
+            let output_size = (self.output.width, self.output.height);
+            if let Some((frame, is_refine)) =
+                self.frames.take_ready(now, |f| f.extent() == output_size)
+            {
+                self.dispatch_encode(frame, is_refine, now)?;
             }
         }
         // Keep one capture request outstanding even while blocked: a newer
@@ -963,6 +1079,132 @@ impl Session {
             self.capture_asked = true;
         }
         Ok(())
+    }
+
+    fn dispatch_encode(
+        &mut self,
+        frame: CapturedFrame,
+        is_refine: bool,
+        submitted_at: Instant,
+    ) -> Result<()> {
+        // A resize can make GBM allocation fail after GPU encoding has
+        // already succeeded. Switch tiers before importing the shm frame.
+        if frame.buffer.is_shm() && self.pipeline == VideoPipeline::Gpu {
+            tracing::warn!("capture fell back to wl_shm; falling back to the CPU pipeline");
+            self.fall_back_to_cpu()?;
+        }
+        let (force_keyframe, generation) = self.frames.begin_encode();
+        let was_blocked = !is_refine && std::mem::take(&mut self.blocked_noted);
+        self.encoder.encode(EncodeJob {
+            frame,
+            stream: self.stream,
+            force_keyframe,
+            is_refine,
+            was_blocked,
+            submitted_at,
+            generation,
+        })
+    }
+
+    fn on_encode_event(&mut self, ev: Option<EncodeEvent>) -> Result<ControlFlow<()>> {
+        match ev {
+            Some(EncodeEvent::Encoded {
+                frame,
+                encoded,
+                enc_us,
+                is_refine,
+                was_blocked,
+                submitted_at,
+                generation,
+            }) => {
+                let now = Instant::now();
+                let total = encoded.main.len() + encoded.aux.as_ref().map_or(0, Vec::len);
+                let keep =
+                    self.matches_output(&frame) && !(self.require_shm && !frame.buffer.is_shm());
+                let converged = is_refine && (total as f64) < self.refined_done_bytes();
+                if self
+                    .frames
+                    .on_encoded(frame, is_refine, generation, keep, converged, now)
+                    == EncodeOutcome::Superseded
+                {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let (width, height) = self.stream;
+                let aux = encoded.aux.unwrap_or_default();
+                let msg = ServerMsg::VideoFrame {
+                    frame_id: self.frame_id,
+                    pts_us: now_ms() * 1000,
+                    keyframe: encoded.keyframe,
+                    damage: vec![Rect {
+                        x: 0,
+                        y: 0,
+                        width: width as i32,
+                        height: height as i32,
+                    }],
+                    data_len: encoded.main.len() as u32,
+                    aux_len: aux.len() as u32,
+                };
+                tracing::debug!(
+                    frame_id = self.frame_id,
+                    key = encoded.keyframe,
+                    main = encoded.main.len(),
+                    aux = aux.len(),
+                    enc_us,
+                    inflight_bytes = self.link.inflight_bytes(),
+                    "queued frame"
+                );
+                // A frame that neither waited on the byte cap nor fills the pipe is
+                // app-limited: its delivery rate reflects the content (a quiet
+                // screen codes tiny frames), not what the link could carry. Such
+                // samples may only raise the rate estimate.
+                let cap = self.link.cap_bytes(now, self.ctl.is_slow_start());
+                let app_limited = is_refine
+                    || (!was_blocked
+                        && self.link.inflight_bytes() + total as u64 + self.link.est_frame_bytes()
+                            <= cap);
+                self.writer.send(msg, vec![encoded.main, aux]);
+                self.ctl.note_frame_sent(now);
+                self.link
+                    .on_sent(submitted_at, self.frame_id, total, app_limited);
+                self.note_encode_time(enc_us as f64);
+                // Pace from the encode start so a slow encode adds no extra wait;
+                // advance the slot when on cadence so tokio's ~1 ms deadline rounding
+                // cannot drift 60 fps down to ~57 fps, and re-anchor after a stall or
+                // idle gap so resuming never sends a burst.
+                let interval = self.frame_interval();
+                self.next_send_at = advance_pace_slot(self.next_send_at, submitted_at, interval);
+                self.frame_id += 1;
+                if is_refine && !converged {
+                    tracing::debug!(
+                        bytes = total,
+                        n = self.frames.refines,
+                        "refined still frame"
+                    );
+                }
+                Ok(ControlFlow::Continue(()))
+            }
+            Some(EncodeEvent::FirstGpuEncodeFailed(reason)) => {
+                self.frames.in_flight = false;
+                tracing::warn!(error = %reason, "the first GPU encode failed; falling back to the CPU pipeline");
+                self.fall_back_to_cpu()?;
+                // A tiled NVIDIA dmabuf cannot be read by the CPU. Replace
+                // the capture ring and wait for a fresh shared-memory frame.
+                self.require_shm = true;
+                self.frames.clear_for_shm_fallback();
+                self.encode_us = 0.0;
+                self.capturer().use_shm()?;
+                self.capture_asked = true;
+                Ok(ControlFlow::Continue(()))
+            }
+            Some(EncodeEvent::Fatal(e)) => {
+                self.frames.in_flight = false;
+                Err(e)
+            }
+            None => {
+                self.frames.in_flight = false;
+                Err(self.encoder.join_error("encoder worker thread ended"))
+            }
+        }
     }
 
     /// Room on the link: no frame in the writer queue and the bytes in
@@ -1002,19 +1244,16 @@ impl Session {
 
     /// When the refinement timer should next fire, bounded by the pace.
     fn refine_wake(&self) -> Instant {
-        self.next_refine_at.max(self.next_send_at)
+        self.frames.next_refine_at.max(self.next_send_at)
     }
 
     fn can_refine(&self) -> bool {
-        self.pending.is_none()
-            && self.last_frame.is_some()
-            && self.refines < MAX_REFINES
-            && self.link_has_room()
+        self.frames.can_refine() && self.link_has_room()
     }
 
     /// The ladder level's frame-rate ceiling, bounded by the session's.
     fn fps_cap(&self) -> u32 {
-        self.ladder.level().fps_cap.min(MAX_FPS)
+        self.ladder.level().fps_cap.min(self.max_fps)
     }
 
     /// A rung may only drop the auxiliary stream when the client can
@@ -1038,9 +1277,9 @@ impl Session {
     /// can sustain.
     fn update_fps_cmd(&mut self) {
         let sustainable = if self.encode_us > 0.0 {
-            (1e6 / (self.encode_us * 1.1)).clamp(5.0, MAX_FPS as f64) as u32
+            (1e6 / (self.encode_us * 1.1)).clamp(5.0, self.max_fps as f64) as u32
         } else {
-            MAX_FPS
+            self.max_fps
         };
         self.fps_cmd = self.fps_cap().min(sustainable).max(1);
     }
@@ -1052,7 +1291,7 @@ impl Session {
             stream_config(
                 self.codec,
                 self.chroma,
-                self.video.pipeline(),
+                self.pipeline,
                 &self.output,
                 self.stream,
                 self.base_stream,
@@ -1082,7 +1321,7 @@ impl Session {
         }
         let streams = if chroma == ChromaMode::Dual420 { 2 } else { 1 };
         self.ctl
-            .reconfigure(want.0 as u64 * want.1 as u64, streams, MAX_FPS);
+            .reconfigure(want.0 as u64 * want.1 as u64, streams, self.max_fps);
         let settings = encoder_settings(
             want.0,
             want.1,
@@ -1090,8 +1329,11 @@ impl Session {
             self.fps_cmd,
             self.ctl.vbv_ms(self.fps_cmd),
         );
-        match VideoEncoder::new(&self.video, &settings, chroma == ChromaMode::Dual420) {
-            Ok(encoder) => {
+        match self
+            .encoder
+            .reconfigure(settings.clone(), chroma == ChromaMode::Dual420)
+        {
+            Ok(()) => {
                 tracing::info!(
                     width = want.0,
                     height = want.1,
@@ -1100,21 +1342,11 @@ impl Session {
                     level = self.ladder.index(),
                     "stream reconfigured"
                 );
-                self.encoder = encoder;
                 self.settings = settings;
                 self.stream = want;
                 self.chroma = chroma;
-                // `pending` stays: a captured frame is output-sized, and a
-                // ladder change does not touch the output. Dropping it here
-                // would freeze the screen on its previous content whenever a
-                // step lands just before the screen goes still (the pump's
-                // matches_output check handles real output changes).
-                self.want_keyframe = true;
+                self.frames.on_reconfigured(Instant::now());
                 self.encode_us = 0.0;
-                // The kept still frame produces the new config's keyframe at
-                // once, even when nothing changes on screen.
-                self.refines = 0;
-                self.next_refine_at = Instant::now();
                 Ok(true)
             }
             Err(e) => {
@@ -1157,7 +1389,7 @@ impl Session {
     /// first CPU frame. Used both for a failed first GPU encode and when a
     /// later capture-ring allocation falls back to shared memory.
     fn fall_back_to_cpu(&mut self) -> Result<()> {
-        self.video = VideoTier::Cpu;
+        self.pipeline = VideoPipeline::Cpu;
         self.encoder_max = stream_limit(gliff_sw::Encoder::MAX_SIZE, &self.caps)?;
         self.base_stream =
             EncoderSettings::fit_extent(self.base_stream.0, self.base_stream.1, self.encoder_max);
@@ -1175,7 +1407,7 @@ impl Session {
         self.ctl.reconfigure(
             self.stream.0 as u64 * self.stream.1 as u64,
             streams,
-            MAX_FPS,
+            self.max_fps,
         );
         self.settings = encoder_settings(
             self.stream.0,
@@ -1184,102 +1416,302 @@ impl Session {
             self.fps_cmd,
             self.ctl.vbv_ms(self.fps_cmd),
         );
-        self.encoder = VideoEncoder::new(
-            &self.video,
-            &self.settings,
-            self.chroma == ChromaMode::Dual420,
-        )?;
+        self.encoder
+            .fall_back_to_cpu(self.settings.clone(), self.chroma == ChromaMode::Dual420)?;
+        self.frames.on_reconfigured(Instant::now());
         self.encode_us = 0.0;
-        self.want_keyframe = true;
-        self.refines = 0;
-        self.next_refine_at = Instant::now();
         self.send_config();
         Ok(())
     }
+}
 
-    /// Encode `frame` and queue it; returns the coded byte count.
-    /// `app_limited` marks a send that does not use the capacity we have
-    /// (a refinement pass), so it cannot lower the rate estimate.
-    fn encode_and_send(
-        &mut self,
-        frame: &CapturedFrame,
-        app_limited: bool,
-    ) -> Result<Option<usize>> {
-        // A resize can make GBM allocation fail after GPU encoding has
-        // already succeeded. Switch tiers before importing the shm frame.
-        if frame.buffer.is_shm() && matches!(self.video, VideoTier::Gpu(_)) {
-            tracing::warn!("capture fell back to wl_shm; falling back to the CPU pipeline");
-            self.fall_back_to_cpu()?;
-        }
-        let (width, height) = self.stream;
-        let key = std::mem::take(&mut self.want_keyframe);
-        let t0 = Instant::now();
-        let encoded = match self.encoder.encode(frame, self.stream, key) {
-            Ok(e) => e,
-            Err(e) if matches!(self.video, VideoTier::Gpu(_)) && !self.gpu_encoded => {
-                tracing::warn!(error = %format!("{e:#}"), "the first GPU encode failed; falling back to the CPU pipeline");
-                self.fall_back_to_cpu()?;
-                // A tiled NVIDIA dmabuf cannot be read by the CPU. Replace
-                // the capture ring and wait for a fresh shared-memory frame.
-                self.require_shm = true;
-                self.pending = None;
-                self.last_frame = None;
-                self.refines = MAX_REFINES;
-                self.want_keyframe = true;
-                self.encode_us = 0.0;
-                self.capturer().use_shm()?;
-                self.capture_asked = true;
-                return Ok(None);
+struct WorkerStart {
+    video_mode: VideoMode,
+    capture_mode: CaptureMode,
+    render_node: PathBuf,
+    low_bandwidth: bool,
+    full_chroma: bool,
+    bitrate: Option<u32>,
+    max_fps: u32,
+    caps: ClientCaps,
+    output_size: (u32, u32),
+    start_fps: u32,
+}
+
+struct WorkerReady {
+    pipeline: VideoPipeline,
+    chroma: ChromaMode,
+    stream: (u32, u32),
+    encoder_max: (u32, u32),
+    ctl: RateController,
+    settings: EncoderSettings,
+}
+
+struct EncodeJob {
+    frame: CapturedFrame,
+    stream: (u32, u32),
+    force_keyframe: bool,
+    is_refine: bool,
+    was_blocked: bool,
+    submitted_at: Instant,
+    generation: u64,
+}
+
+enum EncodeCmd {
+    Encode(EncodeJob),
+    SetRate {
+        bitrate: u32,
+        framerate: u32,
+        vbv_ms: u32,
+    },
+    Reconfigure {
+        settings: EncoderSettings,
+        dual: bool,
+        reply: std::sync::mpsc::SyncSender<Result<()>>,
+    },
+    FallBackToCpu {
+        settings: EncoderSettings,
+        dual: bool,
+        reply: std::sync::mpsc::SyncSender<Result<()>>,
+    },
+    Stop,
+}
+
+enum EncodeEvent {
+    Encoded {
+        frame: CapturedFrame,
+        encoded: EncodedFrame,
+        enc_us: u128,
+        is_refine: bool,
+        was_blocked: bool,
+        submitted_at: Instant,
+        generation: u64,
+    },
+    FirstGpuEncodeFailed(String),
+    Fatal(anyhow::Error),
+}
+
+struct EncoderWorker {
+    tx: std::sync::mpsc::Sender<EncodeCmd>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+impl EncoderWorker {
+    fn start(
+        start: WorkerStart,
+        ev_tx: UnboundedSender<EncodeEvent>,
+    ) -> Result<(Self, WorkerReady)> {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<EncodeCmd>();
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<WorkerReady>>(1);
+        let join = std::thread::Builder::new()
+            .name("gliff-encode".into())
+            .spawn(move || {
+                let video =
+                    VideoTier::open(start.video_mode, start.capture_mode, &start.render_node);
+                let on_gpu = matches!(video, VideoTier::Gpu(_));
+                let opened = match VideoStart::open(video, &start) {
+                    Ok(s) => Ok(s),
+                    Err(e) if on_gpu => {
+                        tracing::warn!(
+                            error = %format!("{e:#}"),
+                            "cannot start the GPU video pipeline; falling back to the CPU pipeline"
+                        );
+                        VideoStart::open(VideoTier::Cpu, &start)
+                    }
+                    Err(e) => Err(e),
+                };
+                let (mut video, mut encoder) = match opened {
+                    Ok(vs) => {
+                        let ready = WorkerReady {
+                            pipeline: vs.video.pipeline(),
+                            chroma: vs.chroma,
+                            stream: vs.stream,
+                            encoder_max: vs.encoder_max,
+                            ctl: vs.ctl,
+                            settings: vs.settings,
+                        };
+                        if init_tx.send(Ok(ready)).is_err() {
+                            return;
+                        }
+                        (vs.video, vs.encoder)
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let mut gpu_encoded = false;
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        EncodeCmd::Encode(job) => {
+                            let t0 = Instant::now();
+                            match encoder.encode(&job.frame, job.stream, job.force_keyframe) {
+                                Ok(encoded) => {
+                                    gpu_encoded = true;
+                                    let enc_us = t0.elapsed().as_micros();
+                                    if ev_tx
+                                        .send(EncodeEvent::Encoded {
+                                            frame: job.frame,
+                                            encoded,
+                                            enc_us,
+                                            is_refine: job.is_refine,
+                                            was_blocked: job.was_blocked,
+                                            submitted_at: job.submitted_at,
+                                            generation: job.generation,
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(e) if matches!(video, VideoTier::Gpu(_)) && !gpu_encoded => {
+                                    if ev_tx
+                                        .send(EncodeEvent::FirstGpuEncodeFailed(format!("{e:#}")))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(EncodeEvent::Fatal(e));
+                                    break;
+                                }
+                            }
+                        }
+                        EncodeCmd::SetRate {
+                            bitrate,
+                            framerate,
+                            vbv_ms,
+                        } => encoder.set_rate(bitrate, framerate, vbv_ms),
+                        EncodeCmd::Reconfigure {
+                            settings,
+                            dual,
+                            reply,
+                        } => {
+                            let res = VideoEncoder::new(&video, &settings, dual).map(|fresh| {
+                                encoder = fresh;
+                            });
+                            let _ = reply.send(res);
+                        }
+                        EncodeCmd::FallBackToCpu {
+                            settings,
+                            dual,
+                            reply,
+                        } => {
+                            video = VideoTier::Cpu;
+                            gpu_encoded = false;
+                            let res = VideoEncoder::new(&video, &settings, dual).map(|fresh| {
+                                encoder = fresh;
+                            });
+                            let _ = reply.send(res);
+                        }
+                        EncodeCmd::Stop => break,
+                    }
+                }
+            })
+            .context("spawn encoder thread")?;
+        let mut worker = Self {
+            tx: cmd_tx,
+            join: Some(join),
+        };
+        let ready = match init_rx.recv() {
+            Ok(res) => res?,
+            Err(_) => return Err(worker.join_error("encoder thread died during startup")),
+        };
+        Ok((worker, ready))
+    }
+
+    fn join_error(&mut self, context: &str) -> anyhow::Error {
+        if let Some(handle) = self.join.take() {
+            if let Err(payload) = handle.join() {
+                return anyhow::anyhow!("{context}: panicked: {}", panic_message(payload));
             }
-            Err(e) => return Err(e),
-        };
-        self.gpu_encoded = true;
-        let enc_us = t0.elapsed().as_micros();
-        let aux = encoded.aux.unwrap_or_default();
-        let msg = ServerMsg::VideoFrame {
-            frame_id: self.frame_id,
-            pts_us: now_ms() * 1000,
-            keyframe: encoded.keyframe,
-            damage: vec![Rect {
-                x: 0,
-                y: 0,
-                width: width as i32,
-                height: height as i32,
-            }],
-            data_len: encoded.main.len() as u32,
-            aux_len: aux.len() as u32,
-        };
-        tracing::debug!(
-            frame_id = self.frame_id,
-            key = encoded.keyframe,
-            main = encoded.main.len(),
-            aux = aux.len(),
-            enc_us,
-            inflight_bytes = self.link.inflight_bytes(),
-            "queued frame"
-        );
-        let total = encoded.main.len() + aux.len();
-        // A frame that neither waited on the byte cap nor fills the pipe is
-        // app-limited: its delivery rate reflects the content (a quiet
-        // screen codes tiny frames), not what the link could carry. Such
-        // samples may only raise the rate estimate.
-        let now = Instant::now();
-        let cap = self.link.cap_bytes(now, self.ctl.is_slow_start());
-        let app_limited = app_limited
-            || (!self.blocked_noted
-                && self.link.inflight_bytes() + total as u64 + self.link.est_frame_bytes() <= cap);
-        self.writer.send(msg, vec![encoded.main, aux]);
-        self.ctl.note_frame_sent(now);
-        self.link.on_sent(t0, self.frame_id, total, app_limited);
-        self.note_encode_time(enc_us as f64);
-        // Pace from the encode start so a slow encode adds no extra wait;
-        // after an idle gap or a stall the cadence restarts one interval
-        // after this encode, so resuming never sends a burst.
-        let interval = self.frame_interval();
-        self.next_send_at = (self.next_send_at + interval).max(t0 + interval);
-        self.blocked_noted = false;
-        self.frame_id += 1;
-        Ok(Some(total))
+        }
+        anyhow::anyhow!("{context}: exited unexpectedly")
+    }
+
+    fn encode(&mut self, job: EncodeJob) -> Result<()> {
+        if self.tx.send(EncodeCmd::Encode(job)).is_err() {
+            return Err(self.join_error("cannot submit encode job"));
+        }
+        Ok(())
+    }
+
+    fn set_rate(&self, bitrate: u32, framerate: u32, vbv_ms: u32) {
+        let _ = self.tx.send(EncodeCmd::SetRate {
+            bitrate,
+            framerate,
+            vbv_ms,
+        });
+    }
+
+    fn reconfigure(&mut self, settings: EncoderSettings, dual: bool) -> Result<()> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(EncodeCmd::Reconfigure {
+                settings,
+                dual,
+                reply,
+            })
+            .is_err()
+        {
+            return Err(self.join_error("cannot send reconfigure to encoder"));
+        }
+        match rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err(self.join_error("encoder thread died during reconfigure")),
+        }
+    }
+
+    fn fall_back_to_cpu(&mut self, settings: EncoderSettings, dual: bool) -> Result<()> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(EncodeCmd::FallBackToCpu {
+                settings,
+                dual,
+                reply,
+            })
+            .is_err()
+        {
+            return Err(self.join_error("cannot send CPU fallback to encoder"));
+        }
+        match rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err(self.join_error("encoder thread died during CPU fallback")),
+        }
+    }
+
+    fn stop(&mut self) {
+        let _ = self.tx.send(EncodeCmd::Stop);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for EncoderWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn advance_pace_slot(next_send_at: Instant, started_at: Instant, interval: Duration) -> Instant {
+    if started_at.saturating_duration_since(next_send_at) >= interval / 2 {
+        started_at + interval
+    } else {
+        next_send_at + interval
     }
 }
 
@@ -1360,29 +1792,27 @@ struct VideoStart {
 }
 
 impl VideoStart {
-    fn open(
-        video: VideoTier,
-        cfg: &Config,
-        caps: &ClientCaps,
-        output: &SessionOutput,
-        fps: u32,
-    ) -> Result<Self> {
+    fn open(video: VideoTier, start: &WorkerStart) -> Result<Self> {
         // The CPU tier defaults to one 4:2:0 stream: dual-stream 4:4:4
         // doubles the encode work, which the CPU pays for where the GPU
         // does not. A preference only applies when the client advertises
         // the mode.
         let prefer_single =
-            cfg.low_bandwidth || (matches!(video, VideoTier::Cpu) && !cfg.full_chroma);
-        let chroma = if !caps.chroma.contains(&ChromaMode::Dual420)
-            || (prefer_single && caps.chroma.contains(&ChromaMode::Single420))
+            start.low_bandwidth || (matches!(video, VideoTier::Cpu) && !start.full_chroma);
+        let chroma = if !start.caps.chroma.contains(&ChromaMode::Dual420)
+            || (prefer_single && start.caps.chroma.contains(&ChromaMode::Single420))
         {
             ChromaMode::Single420
         } else {
             ChromaMode::Dual420
         };
-        let encoder_max = stream_limit(video.encoder_max().context("query encoder limits")?, caps)?;
-        let stream = EncoderSettings::fit_extent(output.width, output.height, encoder_max);
-        if stream != (output.width, output.height) {
+        let encoder_max = stream_limit(
+            video.encoder_max().context("query encoder limits")?,
+            &start.caps,
+        )?;
+        let stream =
+            EncoderSettings::fit_extent(start.output_size.0, start.output_size.1, encoder_max);
+        if stream != start.output_size {
             tracing::info!(
                 width = stream.0,
                 height = stream.1,
@@ -1393,15 +1823,15 @@ impl VideoStart {
         let ctl = RateController::new(
             stream.0 as u64 * stream.1 as u64,
             streams,
-            MAX_FPS,
-            cfg.bitrate,
+            start.max_fps,
+            start.bitrate,
         );
         let settings = encoder_settings(
             stream.0,
             stream.1,
             ctl.stream_bitrate(),
-            fps,
-            ctl.vbv_ms(fps),
+            start.start_fps,
+            ctl.vbv_ms(start.start_fps),
         );
         let encoder = VideoEncoder::new(&video, &settings, chroma == ChromaMode::Dual420)
             .context("create encoder")?;
@@ -1603,6 +2033,7 @@ impl Drop for KeepAwake {
 impl Drop for Session {
     fn drop(&mut self) {
         self.inject(InputCmd::ReleaseAll);
+        self.encoder.stop();
     }
 }
 
@@ -1797,7 +2228,7 @@ fn setup_output(
     })?;
     let width = caps.max_width.clamp(320, 1920) & !1;
     let height = caps.max_height.clamp(240, 1080) & !1;
-    if let Err(e) = instance.set_monitor_mode(&output.name, width, height, 60, 1.0) {
+    if let Err(e) = set_headless_mode(instance, &output.name, width, height, cfg.max_fps, 1.0) {
         tracing::warn!(error = %e, "could not set the headless output mode");
     }
     // Hyprland applies the mode asynchronously; stream whatever it settled
@@ -1821,6 +2252,34 @@ fn setup_output(
     // An output added while the remote sleeps comes up switched off.
     output.awake = Some(KeepAwake::start(instance.clone(), output.name.clone())?);
     Ok(output)
+}
+
+/// Request `max_fps` Hz on headless outputs above 60 Hz, falling back to 60 Hz
+/// if the compositor refuses the higher refresh rate.
+fn set_headless_mode(
+    instance: &hypr_ipc::Instance,
+    name: &str,
+    width: u32,
+    height: u32,
+    max_fps: u32,
+    scale: f32,
+) -> Result<()> {
+    let want_hz = max_fps.max(60);
+    if want_hz > 60 {
+        if instance
+            .set_monitor_mode(name, width, height, want_hz, scale)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        tracing::debug!(
+            want_hz,
+            "compositor refused high refresh rate; falling back to 60 Hz"
+        );
+    }
+    instance
+        .set_monitor_mode(name, width, height, 60, scale)
+        .map_err(Into::into)
 }
 
 /// The lowest `gliff-N` no screen uses and no other session holds. A session
@@ -1904,9 +2363,11 @@ fn capture_config(
     cc.shm_fallback = allow_shm;
     cc.mode = capture;
     cc.cursor = true;
-    // One extra ring slot: the session pins the last sent frame for
-    // still-picture refinement.
-    cc.buffers = 4;
+    const COMPOSITOR_SLOTS: usize = 2;
+    const PENDING_SLOTS: usize = 1;
+    const ENCODE_SLOTS: usize = 1;
+    const STILL_REFINE_SLOTS: usize = 1;
+    cc.buffers = COMPOSITOR_SLOTS + PENDING_SLOTS + ENCODE_SLOTS + STILL_REFINE_SLOTS;
     // The capture thread follows the output's size on its own, so it
     // enforces the headless cap too, in case something other than this
     // session resizes the output.
@@ -2207,5 +2668,188 @@ mod tests {
         assert_eq!(headless_target(16384, 16384, 1.0), (2880, 2880));
         assert_eq!(headless_target(u32::MAX, u32::MAX, 1.5), (2880, 2880));
         assert_eq!(headless_target(8192, 4608, 1.25), (3840, 2160));
+    }
+
+    #[test]
+    fn pace_slot_absorbs_timer_jitter_and_reanchors_after_idle() {
+        let interval = Duration::from_secs_f64(1.0 / 60.0);
+        let overshoot = Duration::from_millis(1);
+        let t0 = Instant::now();
+        let mut slot = t0;
+        for _ in 0..60 {
+            let started = slot + overshoot;
+            slot = advance_pace_slot(slot, started, interval);
+        }
+        let elapsed = slot.duration_since(t0);
+        assert!(
+            elapsed.abs_diff(Duration::from_secs(1)) < Duration::from_millis(1),
+            "60 frames with 1 ms timer overshoot should hold 60 fps, got {elapsed:?}"
+        );
+
+        let after_idle = slot + Duration::from_millis(500);
+        assert_eq!(
+            advance_pace_slot(slot, after_idle, interval),
+            after_idle + interval
+        );
+    }
+
+    #[test]
+    fn superseded_in_flight_frames_are_restored_instead_of_freezing() {
+        let t0 = Instant::now();
+        let all_match = |_: &&str| true;
+
+        let mut q = FrameQueue::new(t0);
+        q.on_capture("still");
+        let (f, is_refine) = q.take_ready(t0, all_match).unwrap();
+        assert!(!is_refine);
+        let (_, g0) = q.begin_encode();
+        assert_eq!(
+            q.on_encoded(f, false, g0, true, false, t0),
+            EncodeOutcome::Send
+        );
+
+        let t1 = t0 + REFINE_EVERY;
+        let (f, is_refine) = q.take_ready(t1, all_match).unwrap();
+        assert!(is_refine);
+        let (key, g1) = q.begin_encode();
+        assert!(!key);
+        q.on_reconfigured(t1);
+        assert_eq!(
+            q.on_encoded(f, true, g1, true, false, t1),
+            EncodeOutcome::Superseded
+        );
+        assert!(q.can_refine());
+        let (f2, is_refine2) = q.take_ready(t1, all_match).unwrap();
+        assert_eq!(f2, "still");
+        assert!(is_refine2);
+        let (key2, g2) = q.begin_encode();
+        assert!(key2, "post-reconfig frame must be a keyframe");
+        assert_eq!(g2, g1 + 1);
+
+        let mut q = FrameQueue::new(t0);
+        q.on_capture("newest");
+        let (f, _) = q.take_ready(t0, all_match).unwrap();
+        let (_, g0) = q.begin_encode();
+        q.on_reconfigured(t0);
+        assert_eq!(
+            q.on_encoded(f, false, g0, true, false, t0),
+            EncodeOutcome::Superseded
+        );
+        let (f2, is_refine2) = q.take_ready(t0, all_match).unwrap();
+        assert_eq!(f2, "newest");
+        assert!(!is_refine2);
+        let (key2, _) = q.begin_encode();
+        assert!(key2);
+
+        let mut q = FrameQueue::new(t0);
+        q.on_capture("old-size");
+        let (f, _) = q.take_ready(t0, all_match).unwrap();
+        let (_, g0) = q.begin_encode();
+        q.on_reconfigured(t0);
+        assert_eq!(
+            q.on_encoded(f, false, g0, false, false, t0),
+            EncodeOutcome::Superseded
+        );
+        assert!(q.take_ready(t0, all_match).is_none());
+    }
+
+    #[test]
+    fn requested_keyframe_fires_immediately_after_final_refine_or_inflight_encode() {
+        let t0 = Instant::now();
+        let all_match = |_: &&str| true;
+
+        let mut q = FrameQueue::new(t0);
+        q.on_capture("still");
+        let (f, _) = q.take_ready(t0, all_match).unwrap();
+        let (_, g0) = q.begin_encode();
+        assert_eq!(
+            q.on_encoded(f, false, g0, true, false, t0),
+            EncodeOutcome::Send
+        );
+
+        let t1 = t0 + REFINE_EVERY;
+        let (f, is_refine) = q.take_ready(t1, all_match).unwrap();
+        assert!(is_refine);
+        let (_, g1) = q.begin_encode();
+        q.on_request_keyframe(t1);
+        assert_eq!(
+            q.on_encoded(f, true, g1, true, true, t1),
+            EncodeOutcome::Send
+        );
+        assert!(
+            q.can_refine(),
+            "keyframe must remain schedulable after final refine"
+        );
+        let (kf, is_refine_kf) = q.take_ready(t1, all_match).unwrap();
+        assert_eq!(kf, "still");
+        assert!(is_refine_kf);
+        let (force_key, _) = q.begin_encode();
+        assert!(force_key);
+
+        let mut q = FrameQueue::new(t0);
+        q.on_capture("frame");
+        let (f, _) = q.take_ready(t0, all_match).unwrap();
+        let (_, g0) = q.begin_encode();
+        q.on_request_keyframe(t0);
+        assert_eq!(
+            q.on_encoded(f, false, g0, true, false, t0),
+            EncodeOutcome::Send
+        );
+        let (kf, _) = q.take_ready(t0, all_match).unwrap();
+        assert_eq!(kf, "frame");
+        let (force_key, _) = q.begin_encode();
+        assert!(force_key);
+    }
+
+    #[test]
+    fn encoder_worker_reconfigures_and_preserves_panic_messages() {
+        let caps = ClientCaps {
+            max_width: 1920,
+            max_height: 1080,
+            codecs: vec![Codec::H264],
+            chroma: vec![ChromaMode::Dual420, ChromaMode::Single420],
+            features: vec![],
+        };
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let (mut worker, ready) = EncoderWorker::start(
+            WorkerStart {
+                video_mode: VideoMode::Cpu,
+                capture_mode: CaptureMode::Shm,
+                render_node: PathBuf::from("/dev/null"),
+                low_bandwidth: false,
+                full_chroma: false,
+                bitrate: None,
+                max_fps: 60,
+                caps,
+                output_size: (640, 360),
+                start_fps: 30,
+            },
+            ev_tx,
+        )
+        .unwrap();
+        assert_eq!(ready.pipeline, VideoPipeline::Cpu);
+        assert_eq!(ready.stream, (640, 360));
+
+        worker.set_rate(4_000_000, 60, 250);
+        let ok_settings = encoder_settings(320, 180, 2_000_000, 30, 250);
+        worker.reconfigure(ok_settings, false).unwrap();
+        let bad_settings = encoder_settings(321, 180, 2_000_000, 30, 250);
+        assert!(worker.reconfigure(bad_settings, false).is_err());
+        let dual_settings = encoder_settings(320, 180, 2_000_000, 30, 250);
+        worker.fall_back_to_cpu(dual_settings, true).unwrap();
+        drop(worker);
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(|| panic!("boom from encoder"));
+        let mut panicked = EncoderWorker {
+            tx,
+            join: Some(join),
+        };
+        let err = panicked.join_error("encoder worker thread ended");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("boom from encoder"),
+            "expected panic message in {msg:?}"
+        );
     }
 }

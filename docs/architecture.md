@@ -183,10 +183,14 @@ Every crate with `unsafe` documents the safety requirements at each block.
   after two consecutive evaluations of sustained queueing while blocked —
   one TCP loss-recovery stall never cuts. A future UDP transport feeds the
   same estimator inputs (bytes sent, acks, a blocked marker).
-  Above the controller a ladder of seven levels degrades frame rate first
-  (60, 30, 15 fps), then drops the auxiliary chroma stream, then falls to
-  10 fps, then halves the resolution, with 5 fps as the floor; the level is
-  chosen from affordable bits per pixel at the measured rate. During slow start the ladder moves
+  Above the controller a ladder degrades frame rate first (from `--max-fps`,
+  default 60, adding an intermediate 120 fps rung when `--max-fps` is above
+  120, then 60, 30 and 15 fps), then drops the auxiliary chroma stream, then
+  falls to 10 fps, then halves the resolution, with 5 fps as the floor; the
+  level is chosen from affordable bits per pixel at the measured rate. When
+  `--max-fps` is above 60, headless outputs also request that refresh rate from
+  the compositor (falling back to 60 Hz if refused). During slow start the
+  ladder moves
   freely (the seed jump), so a LAN reaches full quality in under a second
   and a slow link lands on its level at the first real measurement; after
   that, step-ups need 1.25x headroom and a hold that doubles on a flap. The
@@ -199,14 +203,17 @@ Every crate with `unsafe` documents the safety requirements at each block.
   below a fifth of the frame budget), so a picture that arrived soft under
   a low starting budget converges to sharp.
 
-- **Threading.** Each pipeline lives on one thread: the server loop and the
-  client decode worker are current-thread tokio runtimes that own their
-  `gliff-vk` objects. Capture and input each own a Wayland connection on their
-  own calloop thread and talk to the async side through channels; the capture
-  thread hands the whole `CapturedFrame` (its dmabuf) to the encoder, which
-  releases the ring slot when the encode has finished. On both peers, reads and
-  writes run on separate tasks so an input burst cannot starve video and a
-  blocked write cannot block reads.
+- **Threading.** Each video pipeline lives on one thread: the server runs its
+  encoder and `gliff-vk` objects on a dedicated `gliff-encode` thread so
+  encoding does not stall the session's current-thread tokio loop (input,
+  acks, capture scheduling and writes), while the client decode worker is a
+  current-thread tokio runtime that owns its `gliff-vk` objects. Capture and
+  input each own a Wayland connection on their own calloop thread and talk to
+  the async side through channels; the capture thread hands the whole
+  `CapturedFrame` (its dmabuf) through the session to the encoder worker, which
+  returns it after the encode finishes so the ring slot is released in order.
+  On both peers, reads and writes run on separate tasks so an input burst
+  cannot starve video and a blocked write cannot block reads.
 
 - **Client display.** The decode worker exports each finished BGRX image as a
   linear dmabuf and the UI wraps it in a `GdkDmabufTexture` on a
