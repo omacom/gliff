@@ -751,6 +751,7 @@ version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
+ "calloop",
  "clap",
  "dbus",
  "drm-fourcc",
@@ -766,6 +767,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wayland-client",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]

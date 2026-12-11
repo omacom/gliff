@@ -34,10 +34,15 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE];
+pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_PRIVACY];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
+
+/// Privacy mode: `ClientMsg::Privacy` asks a session on a private screen to
+/// cover the remote's other screens and turn its own input off;
+/// `ServerMsg::Privacy` reports the outcome.
+pub const FEATURE_PRIVACY: &str = "privacy";
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -320,6 +325,13 @@ pub enum ClientMsg {
         #[n(1)]
         num: bool,
     },
+    /// Turn privacy mode on or off. Sent only to a server that listed
+    /// [`FEATURE_PRIVACY`]; only a session on a private screen turns it on.
+    #[n(26)]
+    Privacy {
+        #[n(0)]
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
@@ -485,6 +497,12 @@ pub enum ServerMsg {
     Ping {
         #[n(0)]
         t: u64,
+    },
+    /// Whether privacy mode is on, after each `ClientMsg::Privacy`.
+    #[n(16)]
+    Privacy {
+        #[n(0)]
+        enabled: bool,
     },
 }
 
@@ -753,6 +771,7 @@ mod tests {
                 "820682182a1903e8",
             ),
             (ClientMsg::RequestKeyframe, "820780"),
+            (ClientMsg::Privacy { enabled: true }, "82181a81f5"),
         ];
         for (msg, bytes) in client {
             assert_eq!(hex(&minicbor::to_vec(&msg).unwrap()), bytes, "{msg:?}");
@@ -812,6 +831,7 @@ mod tests {
                 ServerMsg::error(ERROR_ENDED_BY_HOST, "m"),
                 "820983190101616d01",
             ),
+            (ServerMsg::Privacy { enabled: false }, "821081f4"),
         ];
         for (msg, bytes) in server {
             assert_eq!(hex(&minicbor::to_vec(&msg).unwrap()), bytes, "{msg:?}");
