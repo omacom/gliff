@@ -37,7 +37,7 @@ pub(crate) struct VideoEncode {
     pub(crate) max_extent: (u32, u32),
     pub(crate) std_header: vk::ExtensionProperties,
     pub(crate) bitstream_alignment: u64,
-    pub(crate) usage_hints: bool,
+    pub(crate) tuning: Option<vk::VideoEncodeTuningModeKHR>,
 }
 
 /// What the Vulkan Video H.264 encoder offers, for `gliff-probe`.
@@ -254,7 +254,7 @@ impl Gpu {
                         max_extent: caps.max_extent,
                         std_header: caps.std_header,
                         bitstream_alignment: caps.bitstream_alignment,
-                        usage_hints: caps.usage_hints,
+                        tuning: caps.tuning,
                     })
                 }
                 _ => None,
@@ -579,10 +579,11 @@ impl Drop for Commands {
     }
 }
 
-/// A timeline semaphore the compute submissions can be ordered by.
+/// A timeline semaphore the compute and encode submissions can be ordered by.
 pub(crate) struct Timeline {
     gpu: Arc<Gpu>,
     pub(crate) semaphore: vk::Semaphore,
+    value: std::cell::Cell<u64>,
 }
 
 impl Timeline {
@@ -596,7 +597,14 @@ impl Timeline {
         Ok(Self {
             gpu: gpu.clone(),
             semaphore,
+            value: std::cell::Cell::new(0),
         })
+    }
+
+    pub(crate) fn next(&self) -> u64 {
+        let v = self.value.get() + 1;
+        self.value.set(v);
+        v
     }
 }
 
