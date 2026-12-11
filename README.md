@@ -115,7 +115,7 @@ current clipboard to the new one.
 Clipboard sharing trusts the host you are looking at: it can request the
 advertised clipboard contents without a local paste. Use `gliff --no-clipboard`
 to disable sharing in both directions when connecting to an untrusted host.
-Local selections marked `x-kde-passwordManagerHint` are not shared.
+Selections marked `x-kde-passwordManagerHint` are not shared, on either machine.
 
 Changing the clipboard cancels unfinished pastes from this machine to the
 remote host. Wait for a file paste to finish before copying something else. Switching
