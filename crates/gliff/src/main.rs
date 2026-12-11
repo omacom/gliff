@@ -1862,9 +1862,9 @@ fn release_pressed_keys(ui: &App) {
     }
 }
 
-/// Record a local key event. Returns false when it should not be forwarded:
-/// an auto-repeat press (the remote compositor repeats on its own) or a
-/// release of a key whose press was never sent.
+/// Record a local key event. Returns true on a real state transition (initial
+/// press or release of a pressed key), and false on a local auto-repeat press
+/// or a release of a key whose press was never sent.
 fn track_key(ui: &App, code: u32, pressed: bool) -> bool {
     let mut keys = ui.pressed_keys.borrow_mut();
     if pressed {
@@ -1932,6 +1932,14 @@ fn install_input_handlers(
                         pressed: true,
                     },
                 );
+            } else if !state.contains(gdk::ModifierType::SUPER_MASK) {
+                // A local auto-repeat. The worker forwards it only to a
+                // server that lists `client-key-repeat`, whose keymap has
+                // repeat off. Not while Super is held: Hyprland repeats
+                // `binde` binds from its own compositor timer regardless of
+                // the keymap, and forwarding repeats would fire one-shot
+                // Super binds such as Super+W on every tick.
+                send(&ui, ClientMsg::KeyRepeat { keycode: code });
             }
             glib::Propagation::Stop
         });

@@ -1,5 +1,7 @@
 //! xkb keymap construction and the per-session key state.
 
+use std::collections::BTreeSet;
+
 use xkbcommon::xkb;
 
 use crate::{Error, Result};
@@ -43,35 +45,60 @@ pub fn key_name(text: &str, evdev_code: u32) -> Result<String> {
 pub struct KeyState {
     pub keymap: xkb::Keymap,
     state: xkb::State,
+    /// Keymap text uploaded to the virtual keyboard (with `repeat= No` on
+    /// every key when remote repeat is disabled).
     pub text: String,
+    /// Original keymap text before repeat stripping, for deduplicating
+    /// unchanged `SetKeymap` updates.
+    pub source_text: String,
+    /// Evdev keycodes that repeated in the source keymap, used to ensure
+    /// `InputCmd::KeyRepeat` never pulses modifiers or lock keys.
+    repeatable: BTreeSet<u32>,
     last_mods: (u32, u32, u32, u32),
 }
 
 impl KeyState {
     pub fn from_text(text: &str) -> Result<Self> {
+        Self::from_text_with_repeat(text, false)
+    }
+
+    pub fn from_text_with_repeat(text: &str, disable_repeat: bool) -> Result<Self> {
         let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let keymap = xkb::Keymap::new_from_string(
-            &ctx,
-            text.to_owned(),
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .ok_or_else(|| Error::Xkb("cannot compile keymap text".into()))?;
+        let source = compile_keymap(&ctx, text)?;
+        let repeatable = collect_repeatable(&source);
+        let (keymap, upload_text) = if disable_repeat {
+            strip_key_repeat(&ctx, &source)?
+        } else {
+            (source, text.to_owned())
+        };
         let state = xkb::State::new(&keymap);
         Ok(Self {
             keymap,
             state,
-            text: text.to_owned(),
+            text: upload_text,
+            source_text: text.to_owned(),
+            repeatable,
             last_mods: (0, 0, 0, 0),
         })
     }
 
+    #[cfg(test)]
     pub fn default_us() -> Result<Self> {
+        Self::default_us_with_repeat(false)
+    }
+
+    pub fn default_us_with_repeat(disable_repeat: bool) -> Result<Self> {
         let text = keymap_from_names(&KeymapNames {
             layout: "us".into(),
             ..Default::default()
         })?;
-        Self::from_text(&text)
+        Self::from_text_with_repeat(&text, disable_repeat)
+    }
+
+    /// True when `evdev_code` repeated in the source keymap (false for
+    /// modifiers, lock keys, and unknown codes).
+    pub fn repeats(&self, evdev_code: u32) -> bool {
+        self.repeatable.contains(&evdev_code)
     }
 
     /// Apply a key event. Returns the new `(depressed, latched, locked, group)`
@@ -182,6 +209,114 @@ impl KeyState {
         self.state = xkb::State::new(&self.keymap);
         self.last_mods = (0, 0, 0, 0);
     }
+}
+
+fn compile_keymap(ctx: &xkb::Context, text: &str) -> Result<xkb::Keymap> {
+    xkb::Keymap::new_from_string(
+        ctx,
+        text.to_owned(),
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .ok_or_else(|| Error::Xkb("cannot compile keymap text".into()))
+}
+
+fn collect_repeatable(keymap: &xkb::Keymap) -> BTreeSet<u32> {
+    let mut set = BTreeSet::new();
+    keymap.key_for_each(|km, kc| {
+        if km.key_repeats(kc) {
+            let raw = kc.raw();
+            if raw >= 8 {
+                set.insert(raw - 8);
+            }
+        }
+    });
+    set
+}
+
+/// Produce a keymap identical to `source` except every key has `repeat= No`,
+/// so Wayland clients on the remote start no repeat timer of their own for a
+/// key the virtual keyboard holds. This does not reach every consumer:
+/// Xwayland can keep the repeat settings it already had, and Hyprland
+/// repeats `binde` binds from its own timer whatever the keymap says.
+fn strip_key_repeat(ctx: &xkb::Context, source: &xkb::Keymap) -> Result<(xkb::Keymap, String)> {
+    let canonical = source.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    let mut overrides = String::new();
+    source.key_for_each(|km, kc| {
+        if km.key_repeats(kc) {
+            if let Some(name) = km.key_get_name(kc) {
+                overrides.push_str("\toverride key <");
+                overrides.push_str(name);
+                overrides.push_str("> { repeat= No };\n");
+            }
+        }
+    });
+    if overrides.is_empty() {
+        return Ok((compile_keymap(ctx, &canonical)?, canonical));
+    }
+    let close = find_symbols_close(&canonical)
+        .ok_or_else(|| Error::Xkb("keymap has no xkb_symbols section".into()))?;
+    let mut patched = String::with_capacity(canonical.len() + overrides.len());
+    patched.push_str(&canonical[..close]);
+    patched.push_str(&overrides);
+    patched.push_str(&canonical[close..]);
+    let compiled = compile_keymap(ctx, &patched)?;
+    let text = compiled.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    Ok((compiled, text))
+}
+
+/// Byte offset of the closing `}` of the `xkb_symbols` block in a canonical
+/// XKB v1 keymap string. The keyword counts only as a section of the keymap
+/// itself: outside a string or `<...>` key name, directly inside
+/// `xkb_keymap { ... }`, and not as part of a longer name, since a section
+/// name or a key name may contain the same text or braces.
+fn find_symbols_close(text: &str) -> Option<usize> {
+    const KEYWORD: &[u8] = b"xkb_symbols";
+    let name = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    // Set once the section keyword is found: its closing brace is the one
+    // that returns to this depth.
+    let mut section = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_string => {
+                i += 2;
+                continue;
+            }
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            // XKB key names (`<...>`) can contain braces or quotes (e.g. `<}>`),
+            // and never contain `>`.
+            b'<' => {
+                while i + 1 < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if section && depth == 1 {
+                    return Some(i);
+                }
+            }
+            _ if !section
+                && depth == 1
+                && bytes[i..].starts_with(KEYWORD)
+                && !(i > 0 && name(bytes[i - 1]))
+                && !bytes.get(i + KEYWORD.len()).is_some_and(|&b| name(b)) =>
+            {
+                section = true;
+                i += KEYWORD.len();
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -321,5 +456,111 @@ mod tests {
         assert_eq!(new.carry_over(&old, [KEY_CAPSLOCK]).2, lock);
         new.update(KEY_CAPSLOCK, false);
         assert_eq!(new.mods().2, lock);
+    }
+
+    #[test]
+    fn strip_key_repeat_disables_all_keys_while_preserving_symbols_and_mods() {
+        for names in [
+            KeymapNames {
+                layout: "us".into(),
+                ..Default::default()
+            },
+            KeymapNames {
+                layout: "us,de".into(),
+                options: Some("ctrl:nocaps".into()),
+                ..Default::default()
+            },
+            KeymapNames {
+                layout: "fr".into(),
+                ..Default::default()
+            },
+        ] {
+            let source_text = keymap_from_names(&names).unwrap();
+            let orig = KeyState::from_text(&source_text).unwrap();
+            let stripped = KeyState::from_text_with_repeat(&source_text, true).unwrap();
+            assert_eq!(stripped.source_text, source_text);
+
+            // Re-parse the uploaded text as a Wayland client would.
+            let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+            let client_km = xkb::Keymap::new_from_string(
+                &ctx,
+                stripped.text.clone(),
+                xkb::KEYMAP_FORMAT_TEXT_V1,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .expect("client parses stripped keymap");
+
+            let mut had_repeatable = false;
+            orig.keymap.key_for_each(|km, kc| {
+                if km.key_repeats(kc) {
+                    had_repeatable = true;
+                }
+                assert!(
+                    !stripped.keymap.key_repeats(kc),
+                    "server keymap still repeats {kc:?}"
+                );
+                assert!(
+                    !client_km.key_repeats(kc),
+                    "client keymap still repeats {kc:?}"
+                );
+                for layout in 0..km.num_layouts_for_key(kc) {
+                    for level in 0..km.num_levels_for_key(kc, layout) {
+                        assert_eq!(
+                            client_km.key_get_syms_by_level(kc, layout, level),
+                            km.key_get_syms_by_level(kc, layout, level),
+                            "syms changed for {kc:?} layout {layout} level {level}"
+                        );
+                    }
+                }
+            });
+            assert!(had_repeatable);
+
+            // Regular typing keys are repeatable; modifiers are not.
+            const KEY_A: u32 = 30;
+            const KEY_BACKSPACE: u32 = 14;
+            const KEY_LEFTSHIFT: u32 = 42;
+            const KEY_LEFTCTRL: u32 = 29;
+            assert!(stripped.repeats(KEY_A));
+            assert!(stripped.repeats(KEY_BACKSPACE));
+            assert!(!stripped.repeats(KEY_LEFTSHIFT));
+            assert!(!stripped.repeats(KEY_LEFTCTRL));
+        }
+    }
+
+    // A section name is free text, and a key may be named anything: neither
+    // is the symbols section.
+    #[test]
+    fn repeat_is_stripped_when_names_contain_the_section_keyword() {
+        let text = keymap_from_names(&KeymapNames {
+            layout: "us".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let canonical = compile_keymap(&ctx, &text)
+            .unwrap()
+            .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        let name = canonical.find("xkb_keycodes \"").unwrap() + "xkb_keycodes \"".len();
+        let end = name + canonical[name..].find('"').unwrap();
+        let renamed = format!("{}xkb_symbols{}", &canonical[..name], &canonical[end..]);
+        let aliased = canonical.replacen("alias <", "alias <xkb_symbols> = <AC01>;\n\talias <", 1);
+        assert_ne!(aliased, canonical);
+        let brace_key = canonical.replace("<AC01>", "<}>");
+        assert_ne!(brace_key, canonical);
+        for text in [renamed, aliased] {
+            assert!(text.find("xkb_symbols").unwrap() < text.find("xkb_types").unwrap());
+            let stripped = KeyState::from_text_with_repeat(&text, true).unwrap();
+            stripped
+                .keymap
+                .key_for_each(|km, kc| assert!(!km.key_repeats(kc), "{kc:?} still repeats"));
+            const KEY_A: u32 = 30;
+            assert!(stripped.repeats(KEY_A));
+        }
+        let stripped = KeyState::from_text_with_repeat(&brace_key, true).unwrap();
+        stripped
+            .keymap
+            .key_for_each(|km, kc| assert!(!km.key_repeats(kc), "{kc:?} still repeats"));
+        const KEY_A: u32 = 30;
+        assert!(stripped.repeats(KEY_A));
     }
 }

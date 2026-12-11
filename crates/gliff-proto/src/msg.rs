@@ -32,9 +32,13 @@ pub use crate::clipboard::{ClipboardFile, ClipboardItem, ClipboardMsg};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
+/// Client drives key auto-repeat (`ClientMsg::KeyRepeat`) while the server
+/// disables remote auto-repeat in its virtual keyboard's keymap.
+pub const FEATURE_CLIENT_KEY_REPEAT: &str = "client-key-repeat";
+
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE];
+pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_CLIENT_KEY_REPEAT];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
@@ -319,6 +323,14 @@ pub enum ClientMsg {
         caps: bool,
         #[n(1)]
         num: bool,
+    },
+    /// An auto-repeat press of a key already held down. Sent only when both
+    /// peers advertised [`FEATURE_CLIENT_KEY_REPEAT`], in which case the
+    /// server disables remote auto-repeat in its virtual keyboard's keymap.
+    #[n(18)]
+    KeyRepeat {
+        #[n(0)]
+        keycode: u32,
     },
 }
 
@@ -628,6 +640,7 @@ mod tests {
                 keycode: 30,
                 pressed: true,
             },
+            ClientMsg::KeyRepeat { keycode: 30 },
             ClientMsg::PointerAxis {
                 axis: Axis::Vertical,
                 value: 1.5,
@@ -753,6 +766,7 @@ mod tests {
                 "820682182a1903e8",
             ),
             (ClientMsg::RequestKeyframe, "820780"),
+            (ClientMsg::KeyRepeat { keycode: 30 }, "821281181e"),
         ];
         for (msg, bytes) in client {
             assert_eq!(hex(&minicbor::to_vec(&msg).unwrap()), bytes, "{msg:?}");

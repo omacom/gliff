@@ -17,7 +17,8 @@ use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
     OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_ENDED_BY_HOST,
-    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, PROTOCOL_VERSION,
+    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, FEATURE_CLIENT_KEY_REPEAT,
+    PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
@@ -200,10 +201,13 @@ where
     )
     .await?;
 
+    // The client repeats held keys itself when it lists the feature, so the
+    // keymap the virtual keyboard uploads has repeat off.
+    let client_key_repeat = caps.features.iter().any(|f| f == FEATURE_CLIENT_KEY_REPEAT);
     let input = report_setup(
         &mut writer,
         shutdown.as_mut(),
-        start_input(&cfg.target, &output.name, &keymap),
+        start_input(&cfg.target, &output.name, &keymap, client_key_repeat),
     )
     .await?;
     input.send(output.logical_extent()).ok();
@@ -635,6 +639,7 @@ impl Session {
                 code: keycode,
                 pressed,
             }),
+            ClientMsg::KeyRepeat { keycode } => self.inject(InputCmd::KeyRepeat { code: keycode }),
             ClientMsg::PointerMotion { x, y } => self.inject(InputCmd::Motion { x, y }),
             ClientMsg::PointerButton { button, pressed } => {
                 self.inject(InputCmd::Button { button, pressed })
@@ -1988,11 +1993,17 @@ fn start_capture(
     Ok(Capturer::start(cc, sink)?)
 }
 
-fn start_input(target: &Target, output: &str, keymap: &str) -> Result<Input> {
+fn start_input(
+    target: &Target,
+    output: &str,
+    keymap: &str,
+    disable_key_repeat: bool,
+) -> Result<Input> {
     let mut ic = InputConfig::new(output.to_string());
     ic.target = target.clone();
     ic.keymap = (!keymap.is_empty()).then(|| keymap.to_string());
-    tracing::debug!(bytes = keymap.len(), "client keymap");
+    ic.disable_key_repeat = disable_key_repeat;
+    tracing::debug!(bytes = keymap.len(), disable_key_repeat, "client keymap");
     Ok(Input::start(ic, Box::new(|_| {}))?)
 }
 

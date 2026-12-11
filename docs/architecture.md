@@ -91,6 +91,22 @@ Every crate with `unsafe` documents the safety requirements at each block.
   disconnected until it is clicked. Clients that predate code 257 reconnect
   as they would after any other error.
 
+- **Key repeat comes from the client.** A held key reaches the remote as one
+  press, and a remote that repeats it from its own timer keeps typing for as
+  long as the release is held up on the link. When both ends list
+  `client-key-repeat` the server turns repeat off for every key in the keymap
+  its virtual keyboard uploads, and the client forwards its own repeats as
+  `ClientMsg::KeyRepeat`. The server plays each one as a release and a press
+  of the key, only when `client-key-repeat` was negotiated, the key is held,
+  and it repeated in the client's keymap (so modifiers and locks that do not
+  repeat in the source keymap never pulse). The client sends no repeat while
+  Super is held, so one-shot Super binds run once while Hyprland's `binde`
+  binds keep repeating from the compositor's own timer. Known limits:
+  Xwayland and Hyprland's `binde` binds repeat from their own settings, and
+  because each repeat pulse sends a real release and press, non-Super
+  one-shot Hyprland binds, push-to-talk keys, and apps that treat key-up as
+  end-of-hold see a release on each repeat tick.
+
 - **Why not UDP.** Measured on 2026-09-14 between two Wi-Fi machines over
   Tailscale's direct path (MTU 1280, 330-380 Mbit/s of SSH throughput, RTT
   3-12 ms with contention spikes): a 1856x1238 Dual420 mirror ran at 58 fps

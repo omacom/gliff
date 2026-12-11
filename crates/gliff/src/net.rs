@@ -14,8 +14,8 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_LOCK_STATE,
-    PROTOCOL_VERSION,
+    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_CLIENT_KEY_REPEAT,
+    FEATURE_LOCK_STATE, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -520,6 +520,7 @@ where
     let mut got_ack = false;
     let mut headless = false;
     let mut server_locks = false;
+    let mut server_key_repeat = false;
     let (mut cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
@@ -535,6 +536,7 @@ where
                 }
                 tracing::debug!(?features, "server features");
                 server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
+                server_key_repeat = features.iter().any(|f| f == FEATURE_CLIENT_KEY_REPEAT);
                 headless = session.headless;
                 got_ack = true;
             }
@@ -637,6 +639,9 @@ where
                     }
                     cmd = input.recv() => match cmd {
                         Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
+                        Some(ToWorker::Send(ClientMsg::KeyRepeat { .. })) if !server_key_repeat => {
+                            continue
+                        }
                         Some(ToWorker::Send(m)) => m,
                         Some(ToWorker::Zoom(z)) => {
                             let _ = zoom_tx.send(z);
@@ -1300,6 +1305,14 @@ mod session_tests {
     impl FakeServer {
         /// Answer the worker's Hello and send the first StreamConfig.
         async fn handshake(&mut self, config: ServerMsg) {
+            self.handshake_with_features(config, features()).await;
+        }
+
+        async fn handshake_with_features(
+            &mut self,
+            config: ServerMsg,
+            server_features: Vec<String>,
+        ) {
             let hello = self.rd.read_msg::<ClientMsg>().await.unwrap();
             assert!(matches!(hello, ClientMsg::Hello { .. }), "{hello:?}");
             let ack = ServerMsg::HelloAck {
@@ -1309,7 +1322,7 @@ mod session_tests {
                     output: "test".into(),
                 },
                 outputs: Vec::new(),
-                features: features(),
+                features: server_features,
             };
             self.wr.write_msg(&ack).await.unwrap();
             self.wr.write_msg(&config).await.unwrap();
@@ -1609,6 +1622,67 @@ mod session_tests {
             assert_eq!((latest.width, latest.argb.len()), (24, 24 * 8 * 4));
         })
         .unwrap();
+    }
+
+    #[test]
+    fn key_repeat_is_forwarded_only_when_advertised() {
+        for advertised in [true, false] {
+            let server_features = if advertised {
+                features()
+            } else {
+                vec![FEATURE_LOCK_STATE.to_string()]
+            };
+            with_session(|mut srv| async move {
+                srv.handshake_with_features(config((16, 16), (16, 16)), server_features)
+                    .await;
+                srv.statuses_until(connected).await;
+                srv.input
+                    .send(ToWorker::Send(ClientMsg::KeyRepeat { keycode: 30 }))
+                    .unwrap();
+                srv.input
+                    .send(ToWorker::Send(ClientMsg::Key {
+                        keycode: 30,
+                        pressed: false,
+                    }))
+                    .unwrap();
+                let mut msgs = Vec::new();
+                loop {
+                    let msg = tokio::time::timeout(WAIT, srv.rd.read_msg::<ClientMsg>())
+                        .await
+                        .expect("client key message")
+                        .unwrap();
+                    let done = matches!(
+                        msg,
+                        ClientMsg::Key {
+                            keycode: 30,
+                            pressed: false
+                        }
+                    );
+                    if matches!(msg, ClientMsg::KeyRepeat { .. } | ClientMsg::Key { .. }) {
+                        msgs.push(msg);
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                let expected = if advertised {
+                    vec![
+                        ClientMsg::KeyRepeat { keycode: 30 },
+                        ClientMsg::Key {
+                            keycode: 30,
+                            pressed: false,
+                        },
+                    ]
+                } else {
+                    vec![ClientMsg::Key {
+                        keycode: 30,
+                        pressed: false,
+                    }]
+                };
+                assert_eq!(msgs, expected);
+            })
+            .unwrap();
+        }
     }
 
     #[test]

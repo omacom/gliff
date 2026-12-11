@@ -54,6 +54,10 @@ pub struct InputConfig {
     pub output: String,
     /// Full xkb keymap text (format v1). `None` uses the compositor default.
     pub keymap: Option<String>,
+    /// Strip auto-repeat from the uploaded virtual-keyboard keymap so remote
+    /// clients never repeat keys on their own during network stalls; the
+    /// client drives repeats with [`InputCmd::KeyRepeat`] instead.
+    pub disable_key_repeat: bool,
 }
 
 impl InputConfig {
@@ -62,6 +66,7 @@ impl InputConfig {
             target: Target::default(),
             output: output.into(),
             keymap: None,
+            disable_key_repeat: false,
         }
     }
 }
@@ -72,6 +77,11 @@ pub enum InputCmd {
     Key {
         code: u32,
         pressed: bool,
+    },
+    /// Repeat a key already held down (emits release + press when held and
+    /// repeatable in the source keymap).
+    KeyRepeat {
+        code: u32,
     },
     /// Absolute pointer position in logical output coordinates.
     Motion {

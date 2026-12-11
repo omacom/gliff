@@ -52,6 +52,7 @@ struct State {
     /// Rebind trigger and motion extent; see [`Binding`].
     binding: Binding,
     keys: KeyState,
+    disable_key_repeat: bool,
     pressed_keys: BTreeSet<u32>,
     pressed_buttons: BTreeSet<u32>,
     quit: bool,
@@ -126,8 +127,8 @@ fn run(
     let seat = Seat::bind(&globals, &qh)?;
 
     let keys = match &cfg.keymap {
-        Some(text) => KeyState::from_text(text)?,
-        None => KeyState::default_us()?,
+        Some(text) => KeyState::from_text_with_repeat(text, cfg.disable_key_repeat)?,
+        None => KeyState::default_us_with_repeat(cfg.disable_key_repeat)?,
     };
     let seat_proxy = seat.wl_seat()?.clone();
     let keyboard = kb_mgr.create_virtual_keyboard(&seat_proxy, &qh, ());
@@ -147,6 +148,7 @@ fn run(
         bound: None,
         binding: Binding::new((1, 1, 1, 0), (1, 1)),
         keys,
+        disable_key_repeat: cfg.disable_key_repeat,
         pressed_keys: BTreeSet::new(),
         pressed_buttons: BTreeSet::new(),
         quit: false,
@@ -205,6 +207,12 @@ fn input_loop(
 impl State {
     fn emit(&mut self, ev: InputEvent) {
         (self.sink)(ev);
+    }
+
+    /// The key state for a client keymap, with repeat off in the text to
+    /// upload when the client repeats keys itself.
+    fn key_state(&self, text: &str) -> Result<KeyState> {
+        KeyState::from_text_with_repeat(text, self.disable_key_repeat)
     }
 
     fn upload_keymap(&mut self) -> Result<()> {
@@ -306,6 +314,20 @@ impl LoopState for State {
                     self.keyboard.modifiers(dep, lat, lock, group);
                 }
             }
+            InputCmd::KeyRepeat { code } => {
+                // Only pulse when client-driven repeat was negotiated and the
+                // key is still held and repeatable in the source keymap, so
+                // un-negotiated sessions never double-repeat, late repeats
+                // cannot press a released key, and non-repeating modifiers or
+                // lock keys never pulse.
+                if self.disable_key_repeat
+                    && self.pressed_keys.contains(&code)
+                    && self.keys.repeats(code)
+                {
+                    self.keyboard.key(t, code, 0);
+                    self.keyboard.key(t, code, 1);
+                }
+            }
             InputCmd::Motion { x, y } => {
                 let (w, h) = self.binding.extent;
                 let xi = x.clamp(0.0, (w.saturating_sub(1)) as f64).round() as u32;
@@ -356,8 +378,8 @@ impl LoopState for State {
                 self.pointer.axis_source(source);
                 self.pointer.frame();
             }
-            InputCmd::SetKeymap(text) if text == self.keys.text => {}
-            InputCmd::SetKeymap(text) => match KeyState::from_text(&text) {
+            InputCmd::SetKeymap(text) if text == self.keys.source_text => {}
+            InputCmd::SetKeymap(text) => match self.key_state(&text) {
                 Ok(mut ks) => {
                     let (dep, lat, lock, group) =
                         ks.carry_over(&self.keys, self.pressed_keys.iter().copied());
@@ -538,6 +560,7 @@ mod tests {
             retired: Vec::new(),
             pointer: ptr_mgr.create_virtual_pointer(Some(&seat_proxy), &qh, ()),
             keys: KeyState::default_us().unwrap(),
+            disable_key_repeat: false,
             pressed_keys: BTreeSet::new(),
             pressed_buttons: BTreeSet::new(),
             ptr_mgr,
@@ -631,6 +654,71 @@ mod tests {
                 .collect();
             assert_eq!(ops, [first, SOURCE, FRAME]);
         }
+    }
+
+    #[test]
+    fn key_repeat_pulses_held_repeatable_keys_only() {
+        let (mut state, mut peer, _conn) = fake_state();
+        state.keys = KeyState::default_us_with_repeat(true).unwrap();
+        state.disable_key_repeat = true;
+        let kb_id = state.keyboard.id().protocol_id();
+        state.upload_keymap().unwrap();
+        // An identical SetKeymap is deduplicated even though uploaded text has
+        // repeat stripped.
+        let same_source = state.keys.source_text.clone();
+        state.on_cmd(InputCmd::SetKeymap(same_source));
+        assert_eq!(state.keyboard.id().protocol_id(), kb_id);
+
+        const KEY_LEFTSHIFT: u32 = 42;
+        const KEY_A: u32 = 30;
+        // Repeat of an unpressed key is ignored.
+        state.on_cmd(InputCmd::KeyRepeat { code: KEY_A });
+        assert!(key_requests(&mut peer).is_empty());
+
+        // Press Shift + A, then repeat both: only A pulses.
+        state.on_cmd(InputCmd::Key {
+            code: KEY_LEFTSHIFT,
+            pressed: true,
+        });
+        state.on_cmd(InputCmd::Key {
+            code: KEY_A,
+            pressed: true,
+        });
+        key_requests(&mut peer);
+
+        state.on_cmd(InputCmd::KeyRepeat {
+            code: KEY_LEFTSHIFT,
+        });
+        state.on_cmd(InputCmd::KeyRepeat { code: KEY_A });
+        assert_eq!(
+            key_requests(&mut peer),
+            vec![(kb_id, KEY_A, false), (kb_id, KEY_A, true)]
+        );
+        assert!(state.pressed_keys.contains(&KEY_A));
+
+        // Release A; subsequent late repeat is ignored.
+        state.on_cmd(InputCmd::Key {
+            code: KEY_A,
+            pressed: false,
+        });
+        key_requests(&mut peer);
+        state.on_cmd(InputCmd::KeyRepeat { code: KEY_A });
+        assert!(key_requests(&mut peer).is_empty());
+    }
+
+    #[test]
+    fn key_repeat_is_ignored_when_remote_repeat_is_not_disabled() {
+        let (mut state, mut peer, _conn) = fake_state();
+        state.upload_keymap().unwrap();
+        const KEY_A: u32 = 30;
+        state.on_cmd(InputCmd::Key {
+            code: KEY_A,
+            pressed: true,
+        });
+        key_requests(&mut peer);
+
+        state.on_cmd(InputCmd::KeyRepeat { code: KEY_A });
+        assert!(key_requests(&mut peer).is_empty());
     }
 
     // 2560x1440 at scale 1.25 has a logical size of 2048x1152, which only
