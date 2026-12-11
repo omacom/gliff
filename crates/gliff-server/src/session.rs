@@ -687,6 +687,10 @@ impl Session {
                 tracing::debug!(caps, num, "client locks");
                 self.inject(InputCmd::SetLocks { caps, num })
             }
+            ClientMsg::Layout { group } => {
+                tracing::debug!(group, "client layout");
+                self.inject(InputCmd::SetLayout(group))
+            }
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))

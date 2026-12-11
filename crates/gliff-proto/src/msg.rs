@@ -34,10 +34,12 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE];
+pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_LAYOUT_STATE];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
+/// The client sends `ClientMsg::Layout`.
+pub const FEATURE_LAYOUT_STATE: &str = "layout-state";
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -319,6 +321,16 @@ pub enum ClientMsg {
         caps: bool,
         #[n(1)]
         num: bool,
+    },
+    /// The client's active XKB layout group (0-based), sent when the active
+    /// layout changes or when keyboard focus enters a session so multi-layout
+    /// keymaps stay in step when switched outside XKB key actions (for example
+    /// `hyprctl switchxkblayout`) or when already non-zero on connect. Only to
+    /// a server that lists [`FEATURE_LAYOUT_STATE`].
+    #[n(18)]
+    Layout {
+        #[n(0)]
+        group: u32,
     },
 }
 
@@ -645,6 +657,7 @@ mod tests {
                 caps: false,
                 num: true,
             },
+            ClientMsg::Layout { group: 1 },
         ];
         for m in msgs {
             let bytes = minicbor::to_vec(&m).unwrap();

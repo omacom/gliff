@@ -169,6 +169,32 @@ impl KeyState {
         self.last_mods
     }
 
+    /// Set the locked XKB layout group, leaving modifiers alone. Out-of-range
+    /// indices fall back to layout 0, matching [`carry_over`](Self::carry_over).
+    /// When a depressed or latched group shift already yields `layout` as the
+    /// effective group, the locked layout is left untouched so releasing the
+    /// shift returns to the previous group. Returns the resulting `(depressed,
+    /// latched, locked, group)` to send to the virtual keyboard.
+    pub fn set_layout(&mut self, group: u32) -> (u32, u32, u32, u32) {
+        let layout = if group < self.keymap.num_layouts() {
+            group
+        } else {
+            0
+        };
+        if self.state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE) != layout {
+            self.state.update_mask(
+                self.state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+                self.state.serialize_mods(xkb::STATE_MODS_LATCHED),
+                self.state.serialize_mods(xkb::STATE_MODS_LOCKED),
+                0,
+                0,
+                layout,
+            );
+        }
+        self.last_mods = self.mods();
+        self.last_mods
+    }
+
     fn mods(&self) -> (u32, u32, u32, u32) {
         (
             self.state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
@@ -268,6 +294,94 @@ mod tests {
         assert_eq!((mods.2, mods.3), (caps | num | mod5, 1));
         let mods = ks.set_locks(false, false);
         assert_eq!((mods.2, mods.3), (mod5, 1));
+    }
+
+    #[test]
+    fn set_layout_switches_group_and_keeps_modifiers_and_locks() {
+        const KEY_LEFTCTRL: u32 = 29;
+        const KEY_LEFTALT: u32 = 56;
+        let text = keymap_from_names(&KeymapNames {
+            layout: "us,sk".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut ks = KeyState::from_text(&text).unwrap();
+        let control = 1 << ks.keymap.mod_get_index(xkb::MOD_NAME_CTRL);
+        let caps = 1 << ks.keymap.mod_get_index(xkb::MOD_NAME_CAPS);
+
+        ks.set_locks(true, false);
+        ks.update(KEY_LEFTCTRL, true);
+        let mods = ks.set_layout(1);
+        assert_eq!((mods.0, mods.2, mods.3), (control, caps, 1));
+
+        // Subsequent modifier changes keep the synced layout rather than
+        // resetting it to 0.
+        let mods = ks.update(KEY_LEFTALT, true).expect("alt press");
+        assert_eq!(mods.3, 1);
+        let mods = ks.update(KEY_LEFTALT, false).expect("alt release");
+        assert_eq!((mods.0, mods.2, mods.3), (control, caps, 1));
+
+        // Out-of-range group falls back to 0.
+        let mods = ks.set_layout(99);
+        assert_eq!((mods.0, mods.2, mods.3), (control, caps, 0));
+    }
+
+    #[test]
+    fn set_layout_preserves_locked_group_during_temporary_group_shift() {
+        let text = keymap_from_names(&KeymapNames {
+            layout: "us,sk".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut ks = KeyState::from_text(&text).unwrap();
+        // Simulate a temporary group shift: locked=0, depressed=1 -> effective=1.
+        ks.state.update_mask(0, 0, 0, 1, 0, 0);
+        let mods = ks.set_layout(1);
+        assert_eq!(mods.3, 1);
+        assert_eq!(ks.state.serialize_layout(xkb::STATE_LAYOUT_LOCKED), 0);
+    }
+
+    #[test]
+    fn xkb_group_toggles_stay_in_step_with_set_layout() {
+        const KEY_LEFTSHIFT: u32 = 42;
+        const KEY_LEFTALT: u32 = 56;
+        const KEY_LEFTMETA: u32 = 125;
+        const KEY_SPACE: u32 = 57;
+
+        // Release-toggled switch (`grp:alt_shift_toggle`): starting on group 1,
+        // Shift+Alt toggles 1 -> 0, and a confirming `set_layout(0)` after
+        // release stays on 0 without double-toggling.
+        let alt_shift = keymap_from_names(&KeymapNames {
+            layout: "us,sk".into(),
+            options: Some("grp:alt_shift_toggle".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut ks = KeyState::from_text(&alt_shift).unwrap();
+        assert_eq!(ks.set_layout(1).3, 1);
+        ks.update(KEY_LEFTSHIFT, true);
+        ks.update(KEY_LEFTALT, true);
+        ks.update(KEY_LEFTALT, false);
+        ks.update(KEY_LEFTSHIFT, false);
+        assert_eq!(ks.mods().3, 0);
+        assert_eq!(ks.set_layout(0).3, 0);
+
+        // Press-toggled switch (`grp:win_space_toggle`): Space press toggles
+        // 0 -> 1, and `set_layout(1)` after Space release is a no-op.
+        let win_space = keymap_from_names(&KeymapNames {
+            layout: "us,sk".into(),
+            options: Some("grp:win_space_toggle".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut ks = KeyState::from_text(&win_space).unwrap();
+        ks.update(KEY_LEFTMETA, true);
+        ks.update(KEY_SPACE, true);
+        assert_eq!(ks.mods().3, 1);
+        ks.update(KEY_SPACE, false);
+        assert_eq!(ks.set_layout(1).3, 1);
+        ks.update(KEY_LEFTMETA, false);
+        assert_eq!(ks.mods().3, 1);
     }
 
     #[test]

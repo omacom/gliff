@@ -95,6 +95,8 @@ pub enum InputCmd {
         caps: bool,
         num: bool,
     },
+    /// Set the active XKB layout group (0-based) to the client's.
+    SetLayout(u32),
     /// Extent of the output's logical space changed (resize).
     SetExtent {
         width: u32,

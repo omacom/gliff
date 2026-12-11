@@ -52,6 +52,11 @@ struct State {
     /// Rebind trigger and motion extent; see [`Binding`].
     binding: Binding,
     keys: KeyState,
+    /// Out-of-range layout group requested before the client's multi-layout
+    /// keymap arrived (e.g. when `Hello` missed `FIRST_KEYMAP_WAIT` and the
+    /// server fell back to 1-layout `us`); applied once `SetKeymap` supplies
+    /// enough layouts.
+    pending_layout: Option<u32>,
     pressed_keys: BTreeSet<u32>,
     pressed_buttons: BTreeSet<u32>,
     quit: bool,
@@ -147,6 +152,7 @@ fn run(
         bound: None,
         binding: Binding::new((1, 1, 1, 0), (1, 1)),
         keys,
+        pending_layout: None,
         pressed_keys: BTreeSet::new(),
         pressed_buttons: BTreeSet::new(),
         quit: false,
@@ -240,6 +246,7 @@ impl State {
             self.keyboard.key(t, code, 0);
         }
         self.keys.reset();
+        self.pending_layout = None;
         self.keyboard.modifiers(0, 0, 0, 0);
         for b in std::mem::take(&mut self.pressed_buttons) {
             self.pointer.button(t, b, wl_pointer::ButtonState::Released);
@@ -359,8 +366,14 @@ impl LoopState for State {
             InputCmd::SetKeymap(text) if text == self.keys.text => {}
             InputCmd::SetKeymap(text) => match KeyState::from_text(&text) {
                 Ok(mut ks) => {
-                    let (dep, lat, lock, group) =
+                    let (mut dep, mut lat, mut lock, mut group) =
                         ks.carry_over(&self.keys, self.pressed_keys.iter().copied());
+                    if let Some(pending) = self.pending_layout {
+                        if pending < ks.keymap.num_layouts() {
+                            (dep, lat, lock, group) = ks.set_layout(pending);
+                            self.pending_layout = None;
+                        }
+                    }
                     // A new keyboard rather than a new keymap on this one: with
                     // an input method active (fcitx5 on Omarchy) Hyprland routes
                     // keys through its keyboard grab, which keeps the first
@@ -393,6 +406,11 @@ impl LoopState for State {
             },
             InputCmd::SetLocks { caps, num } => {
                 let (dep, lat, lock, group) = self.keys.set_locks(caps, num);
+                self.keyboard.modifiers(dep, lat, lock, group);
+            }
+            InputCmd::SetLayout(group) => {
+                self.pending_layout = (group >= self.keys.keymap.num_layouts()).then_some(group);
+                let (dep, lat, lock, group) = self.keys.set_layout(group);
                 self.keyboard.modifiers(dep, lat, lock, group);
             }
             InputCmd::SetExtent { width, height } => self.binding.set_extent(width, height),
@@ -538,6 +556,7 @@ mod tests {
             retired: Vec::new(),
             pointer: ptr_mgr.create_virtual_pointer(Some(&seat_proxy), &qh, ()),
             keys: KeyState::default_us().unwrap(),
+            pending_layout: None,
             pressed_keys: BTreeSet::new(),
             pressed_buttons: BTreeSet::new(),
             ptr_mgr,
@@ -599,6 +618,39 @@ mod tests {
         conn.flush().unwrap();
         assert!(key_requests(&mut peer).is_empty());
         assert!(state.retired.is_empty());
+    }
+
+    #[test]
+    fn pending_layout_applies_when_multi_layout_keymap_arrives() {
+        const MODIFIERS: u32 = 2;
+        let (mut state, mut peer, conn) = fake_state();
+
+        // Server starts on 1-layout default `us`; requesting group 1 clamps to
+        // 0 for now and queues group 1 until a multi-layout keymap arrives.
+        state.on_cmd(InputCmd::SetLayout(1));
+        conn.flush().unwrap();
+        let mods: Vec<u32> = requests(&mut peer)
+            .into_iter()
+            .filter(|(_, op, args)| *op == MODIFIERS && args.len() == 4)
+            .map(|(_, _, args)| args[3])
+            .collect();
+        assert_eq!(mods, [0]);
+
+        let dual = crate::keymap_from_names(&crate::KeymapNames {
+            layout: "us,sk".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        state.on_cmd(InputCmd::SetKeymap(dual));
+        conn.flush().unwrap();
+        let replacement = state.keyboard.id().protocol_id();
+        let new_mods: Vec<u32> = requests(&mut peer)
+            .into_iter()
+            .filter(|(id, op, args)| *id == replacement && *op == MODIFIERS && args.len() == 4)
+            .map(|(_, _, args)| args[3])
+            .collect();
+        assert_eq!(new_mods, [1]);
+        assert_eq!(state.pending_layout, None);
     }
 
     // Hyprland starts a fresh axis event on every `axis` and writes the

@@ -14,8 +14,8 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_LOCK_STATE,
-    PROTOCOL_VERSION,
+    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_LAYOUT_STATE,
+    FEATURE_LOCK_STATE, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -520,6 +520,7 @@ where
     let mut got_ack = false;
     let mut headless = false;
     let mut server_locks = false;
+    let mut server_layout = false;
     let (mut cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
@@ -535,6 +536,7 @@ where
                 }
                 tracing::debug!(?features, "server features");
                 server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
+                server_layout = features.iter().any(|f| f == FEATURE_LAYOUT_STATE);
                 headless = session.headless;
                 got_ack = true;
             }
@@ -637,6 +639,7 @@ where
                     }
                     cmd = input.recv() => match cmd {
                         Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
+                        Some(ToWorker::Send(ClientMsg::Layout { .. })) if !server_layout => continue,
                         Some(ToWorker::Send(m)) => m,
                         Some(ToWorker::Zoom(z)) => {
                             let _ = zoom_tx.send(z);
@@ -1607,6 +1610,83 @@ mod session_tests {
             assert_eq!(notices.len(), 1);
             let latest = notices[0].take().expect("the latest shape");
             assert_eq!((latest.width, latest.argb.len()), (24, 24 * 8 * 4));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn layout_messages_are_sent_only_when_the_server_lists_the_feature() {
+        // With FEATURE_LAYOUT_STATE advertised, Layout arrives ahead of Key.
+        with_session(|mut server| async move {
+            server.handshake(config((1920, 1080), (1920, 1080))).await;
+            server.statuses_until(connected).await;
+            server
+                .input
+                .send(ToWorker::Send(ClientMsg::Layout { group: 1 }))
+                .unwrap();
+            server
+                .input
+                .send(ToWorker::Send(ClientMsg::Key {
+                    keycode: 21,
+                    pressed: true,
+                }))
+                .unwrap();
+            assert_eq!(
+                server.rd.read_msg::<ClientMsg>().await.unwrap(),
+                ClientMsg::Layout { group: 1 }
+            );
+            assert_eq!(
+                server.rd.read_msg::<ClientMsg>().await.unwrap(),
+                ClientMsg::Key {
+                    keycode: 21,
+                    pressed: true,
+                }
+            );
+        })
+        .unwrap();
+
+        // Without FEATURE_LAYOUT_STATE (older server), Layout is dropped while
+        // the following Key still arrives.
+        with_session(|mut server| async move {
+            let hello = server.rd.read_msg::<ClientMsg>().await.unwrap();
+            assert!(matches!(hello, ClientMsg::Hello { .. }), "{hello:?}");
+            server
+                .wr
+                .write_msg(&ServerMsg::HelloAck {
+                    version: PROTOCOL_VERSION,
+                    session: SessionInfo {
+                        headless: false,
+                        output: "test".into(),
+                    },
+                    outputs: Vec::new(),
+                    features: vec![FEATURE_LOCK_STATE.into()],
+                })
+                .await
+                .unwrap();
+            server
+                .wr
+                .write_msg(&config((1920, 1080), (1920, 1080)))
+                .await
+                .unwrap();
+            server.statuses_until(connected).await;
+            server
+                .input
+                .send(ToWorker::Send(ClientMsg::Layout { group: 1 }))
+                .unwrap();
+            server
+                .input
+                .send(ToWorker::Send(ClientMsg::Key {
+                    keycode: 21,
+                    pressed: true,
+                }))
+                .unwrap();
+            assert_eq!(
+                server.rd.read_msg::<ClientMsg>().await.unwrap(),
+                ClientMsg::Key {
+                    keycode: 21,
+                    pressed: true,
+                }
+            );
         })
         .unwrap();
     }
