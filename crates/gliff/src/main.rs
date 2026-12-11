@@ -143,14 +143,17 @@ struct App {
     /// keyboard stays local until the pointer leaves, or the picture is
     /// clicked.
     released: Cell<bool>,
+    /// True while the compositor marks the window suspended or minimized (e.g.
+    /// on another workspace), so video streaming can pause until shown again.
+    window_suspended: Cell<bool>,
     config_path: PathBuf,
     cli: Cli,
     keymap: keymap::Keymap,
 }
 
-/// One connection to a machine. Every session keeps streaming while the
-/// window shows another, so switching tabs is instant; only the shown one
-/// gets input.
+/// One connection to a machine. Background tabs keep their connection alive
+/// while pausing video streaming so switching tabs resumes promptly without
+/// burning CPU or bandwidth while hidden; only the shown one gets input.
 struct Session {
     /// The tab's name: `user@host`, or the address of a dev `--connect`.
     name: String,
@@ -193,6 +196,8 @@ struct Session {
     resize_scale: Cell<f64>,
     /// The output zoom last asked of the decoder; a new worker starts at 1.
     zoom: Cell<u32>,
+    /// Last visibility state sent to the current worker (`true` = shown).
+    visible_sent: Cell<bool>,
     /// The latest frame and its view, painted when the tab is shown.
     last_frame: RefCell<Option<(gdk::Texture, (u32, u32))>>,
     cursor: RefCell<Option<gdk::Cursor>>,
@@ -227,6 +232,7 @@ impl Session {
             resize_requested: Cell::new((0, 0)),
             resize_scale: Cell::new(0.0),
             zoom: Cell::new(1),
+            visible_sent: Cell::new(true),
             last_frame: RefCell::new(None),
             cursor: RefCell::new(None),
             status: RefCell::new(String::new()),
@@ -442,12 +448,14 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         view_scale: Cell::new(1.0),
         pressed_keys: RefCell::new(BTreeSet::new()),
         released: Cell::new(false),
+        window_suspended: Cell::new(false),
         config_path: Config::default_path(),
         cli: cli.clone(),
         keymap: keymap::watch(),
     });
 
     install_input_handlers(&ui, &video, &window, hotkey);
+    install_visibility_handler(&ui, &window);
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
     refresh_tabs(&ui);
@@ -662,6 +670,51 @@ fn is_active(ui: &App, s: &Rc<Session>) -> bool {
         .borrow()
         .as_ref()
         .is_some_and(|a| Rc::ptr_eq(a, s))
+}
+
+/// Whether `s` is currently visible on screen: it is the active tab and the
+/// window is neither suspended nor minimized by the compositor.
+fn session_visible(ui: &App, s: &Rc<Session>) -> bool {
+    is_active(ui, s) && !ui.window_suspended.get()
+}
+
+/// Notify any worker whose visibility changed so background tabs and windows
+/// on hidden workspaces pause video streaming.
+fn sync_visibility(ui: &App) {
+    for s in ui.sessions.borrow().iter() {
+        let visible = session_visible(ui, s);
+        if s.visible_sent.replace(visible) != visible {
+            if let Some(tx) = s.input_tx.borrow().as_ref() {
+                let _ = tx.send(clipboard::ToWorker::SetVisible(visible));
+            }
+        }
+    }
+}
+
+/// Watch the toplevel surface state so windows moved to an inactive workspace
+/// or minimized pause streaming and resume cleanly when shown again.
+fn install_visibility_handler(ui: &Rc<App>, window: &adw::ApplicationWindow) {
+    let ui = ui.clone();
+    window.connect_realize(move |window| {
+        let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() else {
+            return;
+        };
+        let is_hidden = |state: gdk::ToplevelState| {
+            state.intersects(gdk::ToplevelState::SUSPENDED | gdk::ToplevelState::MINIMIZED)
+        };
+        let suspended = is_hidden(toplevel.state());
+        if ui.window_suspended.replace(suspended) != suspended {
+            sync_visibility(&ui);
+        }
+        let ui = ui.clone();
+        toplevel.connect_state_notify(move |t| {
+            let suspended = is_hidden(t.state());
+            if ui.window_suspended.replace(suspended) != suspended {
+                tracing::debug!(suspended, "window visibility changed");
+                sync_visibility(&ui);
+            }
+        });
+    });
 }
 
 /// Every running session's input. A local clipboard change revokes the
@@ -1005,6 +1058,7 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     ui.video.set_cursor(s.cursor.borrow().as_ref());
     // A background session kept the size the window had when it was last
     // shown.
+    sync_visibility(ui);
     request_resize(ui);
     request_zoom(ui);
     refresh_tabs(ui);
@@ -1016,6 +1070,7 @@ fn show_nothing(ui: &Rc<App>) {
     release_pressed_keys(ui);
     let previous = ui.active.take();
     revoke_local_offer(previous.as_ref(), ui.cli.no_clipboard);
+    sync_visibility(ui);
     ui.window.set_title(Some("Gliff"));
     show_status(ui, "Not connected");
     ui.stats.set_text("");
@@ -1167,6 +1222,8 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let endpoint = s.endpoint.clone();
     let video = gliff_sw::VideoMode::resolve(ui.cli.video.as_deref());
     let keymap = ui.keymap.clone();
+    let visible = session_visible(&ui, &s);
+    s.visible_sent.set(visible);
     std::thread::Builder::new()
         .name("gliff-net".into())
         .spawn(move || {
@@ -1177,6 +1234,7 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
                 status: status_tx,
                 input: input_rx,
                 keymap,
+                visible,
             }
             .run();
         })
@@ -1278,6 +1336,13 @@ fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u
             }
         }
         if let Some(p) = latest {
+            // Skip texture upload when this session is not visible; the
+            // worker already pauses/discards frames while hidden, and any
+            // in-flight frame dropped here preserves `last_frame` for an
+            // instant switch-back until the fresh keyframe arrives.
+            if !session_visible(&ui, &s) {
+                return glib::ControlFlow::Continue;
+            }
             match frame_texture(p.frame) {
                 Ok(texture) => {
                     // Geometry follows the frame that really paints, so the

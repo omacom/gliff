@@ -4,8 +4,30 @@
 //! floating-point reference these kernels are tested against; the fixed-point
 //! result may differ from it by one code value where a sample rounds at .5.
 
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
 use gliff_proto::chroma::Yuv444;
 use rayon::prelude::*;
+
+/// Cap conversion worker threads per process so multiple concurrent sessions
+/// (such as cross-connected clients and servers) do not thrash every core on
+/// high-core-count machines.
+const MAX_CONV_THREADS: usize = 4;
+
+fn conv_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(1, MAX_CONV_THREADS);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("gliff-sw-conv-{i}"))
+            .build()
+            .expect("build gliff-sw conversion thread pool")
+    })
+}
 
 /// A planar I420 frame, tightly packed: Y is `w*h`, U and V are `w/2*h/2`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,41 +79,110 @@ const C_BIAS: i32 = (128 << FRAC) + HALF;
 /// top-left pixel, exactly as `gliff_proto::chroma::yuv444_to_nv12` does.
 /// Width and height must be even; `stride` is bytes per source row.
 pub fn bgra_to_i420(bgra: &[u8], stride: usize, width: usize, height: usize) -> I420 {
+    let mut out = I420::new(width, height);
+    bgra_to_i420_into(bgra, stride, &mut out);
+    out
+}
+
+/// Pack BGRA into an existing [`I420`] buffer without allocating.
+/// Width and height must be even; `stride` is bytes per source row.
+pub fn bgra_to_i420_into(bgra: &[u8], stride: usize, out: &mut I420) {
+    let (width, height) = (out.width, out.height);
     assert!(
         width.is_multiple_of(2) && height.is_multiple_of(2),
         "dimensions must be even"
     );
     let cw = width / 2;
-    let mut out = I420::new(width, height);
-    out.y
-        .par_chunks_mut(2 * width)
-        .zip(out.u.par_chunks_mut(cw))
-        .zip(out.v.par_chunks_mut(cw))
-        .enumerate()
-        .for_each(|(pair, ((y, u), v))| {
-            let top = &bgra[2 * pair * stride..][..width * 4];
-            let bottom = &bgra[(2 * pair + 1) * stride..][..width * 4];
-            let (y_top, y_bottom) = y.split_at_mut(width);
-            row_y(top, y_top);
-            row_y(bottom, y_bottom);
-            row_uv(top, u, v, 2);
-        });
-    out
+    conv_pool().install(|| {
+        out.y
+            .par_chunks_mut(2 * width)
+            .zip(out.u.par_chunks_mut(cw))
+            .zip(out.v.par_chunks_mut(cw))
+            .enumerate()
+            .for_each(|(pair, ((y, u), v))| {
+                let top = &bgra[2 * pair * stride..][..width * 4];
+                let bottom = &bgra[(2 * pair + 1) * stride..][..width * 4];
+                let (y_top, y_bottom) = y.split_at_mut(width);
+                row_y(top, y_top);
+                row_y(bottom, y_bottom);
+                row_uv(top, u, v, 2);
+            });
+    });
+}
+
+/// Fused single-pass BGRA to AVC444 dual I420 (`main` + `aux`) directly into
+/// caller-owned scratch buffers, producing bit-identical output to
+/// `split_yuv444(&bgra_to_yuv444(...))` without an intermediate 4:4:4 frame.
+pub fn bgra_to_dual_i420_into(bgra: &[u8], stride: usize, main: &mut I420, aux: &mut I420) {
+    let (w, h) = (main.width, main.height);
+    assert_eq!((aux.width, aux.height), (w, h), "buffer sizes must match");
+    assert!(
+        w.is_multiple_of(2) && h.is_multiple_of(2),
+        "dimensions must be even"
+    );
+    thread_local! {
+        static DUAL_ROW_SCRATCH: RefCell<(Vec<u8>, Vec<u8>)> =
+            const { RefCell::new((Vec::new(), Vec::new())) };
+    }
+
+    let (cw, half) = (w / 2, h / 2);
+    let (aux_u, aux_v) = aux.y.split_at_mut(half * w);
+    conv_pool().install(|| {
+        main.y
+            .par_chunks_mut(2 * w)
+            .zip(main.u.par_chunks_mut(cw))
+            .zip(main.v.par_chunks_mut(cw))
+            .zip(aux.u.par_chunks_mut(cw))
+            .zip(aux.v.par_chunks_mut(cw))
+            .zip(aux_u.par_chunks_mut(w))
+            .zip(aux_v.par_chunks_mut(w))
+            .enumerate()
+            .for_each(|(by, ((((((y, mu), mv), au), av), odd_u), odd_v))| {
+                let top = &bgra[2 * by * stride..][..w * 4];
+                let bottom = &bgra[(2 * by + 1) * stride..][..w * 4];
+                let (y_top, y_bottom) = y.split_at_mut(w);
+                row_y(top, y_top);
+                row_y(bottom, y_bottom);
+
+                // Even row: even columns go to main U/V, odd columns to aux U/V.
+                DUAL_ROW_SCRATCH.with_borrow_mut(|(row_u, row_v)| {
+                    if row_u.len() < w {
+                        row_u.resize(w, 0);
+                        row_v.resize(w, 0);
+                    }
+                    let (ru, rv) = (&mut row_u[..w], &mut row_v[..w]);
+                    row_uv(top, ru, rv, 1);
+                    for ((pair, e), o) in ru.chunks_exact(2).zip(mu).zip(au) {
+                        *e = pair[0];
+                        *o = pair[1];
+                    }
+                    for ((pair, e), o) in rv.chunks_exact(2).zip(mv).zip(av) {
+                        *e = pair[0];
+                        *o = pair[1];
+                    }
+                });
+
+                // Odd row: full-width U in top half of aux luma, V in bottom half.
+                row_uv(bottom, odd_u, odd_v, 1);
+            });
+    });
 }
 
 /// Convert BGRA to planar 4:4:4, for the dual-stream split.
 pub fn bgra_to_yuv444(bgra: &[u8], stride: usize, width: usize, height: usize) -> Yuv444 {
     let mut out = Yuv444::new(width, height);
-    out.y
-        .par_chunks_mut(width)
-        .zip(out.u.par_chunks_mut(width))
-        .zip(out.v.par_chunks_mut(width))
-        .enumerate()
-        .for_each(|(row, ((y, u), v))| {
-            let line = &bgra[row * stride..][..width * 4];
-            row_y(line, y);
-            row_uv(line, u, v, 1);
-        });
+    conv_pool().install(|| {
+        out.y
+            .par_chunks_mut(width)
+            .zip(out.u.par_chunks_mut(width))
+            .zip(out.v.par_chunks_mut(width))
+            .enumerate()
+            .for_each(|(row, ((y, u), v))| {
+                let line = &bgra[row * stride..][..width * 4];
+                row_y(line, y);
+                row_uv(line, u, v, 1);
+            });
+    });
     out
 }
 
@@ -154,18 +245,20 @@ pub fn i420_to_bgra(
     );
     let (sy, su, sv) = strides;
     let mut out = vec![0u8; width * height * 4];
-    out.par_chunks_mut(width * 4)
-        .enumerate()
-        .for_each(|(row, line)| {
-            let cw = width / 2;
-            row_bgra(
-                &y[row * sy..][..width],
-                &u[row / 2 * su..][..cw],
-                &v[row / 2 * sv..][..cw],
-                line,
-                true,
-            );
-        });
+    conv_pool().install(|| {
+        out.par_chunks_mut(width * 4)
+            .enumerate()
+            .for_each(|(row, line)| {
+                let cw = width / 2;
+                row_bgra(
+                    &y[row * sy..][..width],
+                    &u[row / 2 * su..][..cw],
+                    &v[row / 2 * sv..][..cw],
+                    line,
+                    true,
+                );
+            });
+    });
     out
 }
 
@@ -173,18 +266,20 @@ pub fn i420_to_bgra(
 pub fn yuv444_to_bgra(src: &Yuv444) -> Vec<u8> {
     let w = src.width;
     let mut out = vec![0u8; w * src.height * 4];
-    out.par_chunks_mut(w * 4)
-        .enumerate()
-        .for_each(|(row, line)| {
-            let at = row * w..row * w + w;
-            row_bgra(
-                &src.y[at.clone()],
-                &src.u[at.clone()],
-                &src.v[at],
-                line,
-                false,
-            );
-        });
+    conv_pool().install(|| {
+        out.par_chunks_mut(w * 4)
+            .enumerate()
+            .for_each(|(row, line)| {
+                let at = row * w..row * w + w;
+                row_bgra(
+                    &src.y[at.clone()],
+                    &src.u[at.clone()],
+                    &src.v[at],
+                    line,
+                    false,
+                );
+            });
+    });
     out
 }
 
@@ -589,6 +684,21 @@ mod tests {
                 max_diff(&yuv444_to_bgra(&src), &color::yuv444_to_bgra(&src)) <= 1,
                 "at {w}x{h}"
             );
+        }
+    }
+
+    #[test]
+    fn fused_dual_i420_matches_two_pass_split_exactly() {
+        let mut rng = Rng(29);
+        for (w, h) in SIZES {
+            let stride = w * 4 + 12;
+            let bgra = rng.bytes(stride * h);
+            let (want_main, want_aux) = split_yuv444(&bgra_to_yuv444(&bgra, stride, w, h));
+            let mut got_main = I420::new(w, h);
+            let mut got_aux = I420::new(w, h);
+            bgra_to_dual_i420_into(&bgra, stride, &mut got_main, &mut got_aux);
+            assert_eq!(got_main, want_main, "main at {w}x{h}");
+            assert_eq!(got_aux, want_aux, "aux at {w}x{h}");
         }
     }
 

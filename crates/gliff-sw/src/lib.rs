@@ -244,6 +244,8 @@ impl YUVSource for I420 {
 pub struct Encoder {
     main: H264Encoder,
     aux: Option<H264Encoder>,
+    main_buf: convert::I420,
+    aux_buf: Option<convert::I420>,
     settings: EncoderSettings,
     frames: u64,
     /// When the encoders were last created; every creation costs a keyframe.
@@ -257,9 +259,14 @@ impl Encoder {
     pub fn new(settings: EncoderSettings, dual: bool) -> Result<Self> {
         let main = new_h264_encoder(&settings)?;
         let aux = dual.then(|| new_h264_encoder(&settings)).transpose()?;
+        let (w, h) = (settings.width as usize, settings.height as usize);
+        let main_buf = convert::I420::new(w, h);
+        let aux_buf = dual.then(|| convert::I420::new(w, h));
         Ok(Self {
             main,
             aux,
+            main_buf,
+            aux_buf,
             settings,
             frames: 0,
             rebuilt_at: std::time::Instant::now(),
@@ -290,11 +297,20 @@ impl Encoder {
         }
         self.settings.bitrate = bitrate;
         self.settings.framerate = framerate.max(1);
-        match Self::new(self.settings.clone(), self.aux.is_some()) {
-            Ok(fresh) => {
-                self.main = fresh.main;
-                self.aux = fresh.aux;
-                self.rebuilt_at = fresh.rebuilt_at;
+        let fresh = (|| -> Result<(H264Encoder, Option<H264Encoder>)> {
+            let main = new_h264_encoder(&self.settings)?;
+            let aux = self
+                .aux
+                .is_some()
+                .then(|| new_h264_encoder(&self.settings))
+                .transpose()?;
+            Ok((main, aux))
+        })();
+        match fresh {
+            Ok((main, aux)) => {
+                self.main = main;
+                self.aux = aux;
+                self.rebuilt_at = std::time::Instant::now();
             }
             Err(e) => tracing::warn!(error = %e, bitrate, "could not re-create the encoder"),
         }
@@ -302,13 +318,12 @@ impl Encoder {
 
     /// Encode packed BGRA pixels of exactly `settings` size, tightly packed.
     pub fn encode_bgra(&mut self, bgra: &[u8], force_keyframe: bool) -> Result<EncodedFrame> {
-        let (w, h) = (self.settings.width as usize, self.settings.height as usize);
-        let (main_i420, aux_i420) = if self.aux.is_some() {
-            let (m, a) = convert::split_yuv444(&convert::bgra_to_yuv444(bgra, w * 4, w, h));
-            (m, Some(a))
+        let w = self.settings.width as usize;
+        if let Some(aux_buf) = &mut self.aux_buf {
+            convert::bgra_to_dual_i420_into(bgra, w * 4, &mut self.main_buf, aux_buf);
         } else {
-            (convert::bgra_to_i420(bgra, w * 4, w, h), None)
-        };
+            convert::bgra_to_i420_into(bgra, w * 4, &mut self.main_buf);
+        }
         let ts = Timestamp::from_millis(self.frames * 1000 / self.settings.framerate.max(1) as u64);
         self.frames += 1;
         if force_keyframe {
@@ -317,8 +332,8 @@ impl Encoder {
                 a.force_intra_frame();
             }
         }
-        let (main, keyframe) = encode_i420(&mut self.main, &main_i420, ts)?;
-        let aux = match (&mut self.aux, &aux_i420) {
+        let (main, keyframe) = encode_i420(&mut self.main, &self.main_buf, ts)?;
+        let aux = match (&mut self.aux, &self.aux_buf) {
             (Some(enc), Some(i420)) => Some(encode_i420(enc, i420, ts)?.0),
             _ => None,
         };
@@ -462,6 +477,30 @@ impl Decoder {
         };
         self.held = self.held.saturating_sub(1);
         Ok(Some(frame))
+    }
+
+    /// Feed one access unit pair into OpenH264 so the DPB reference state stays
+    /// valid, without running YUV-to-BGRA colour conversion or allocating a
+    /// display buffer. Returns `true` when a decoded picture was discarded, so
+    /// callers tracking buffered access units stay in lockstep.
+    pub fn decode_discard(&mut self, main: &[u8], aux: &[u8]) -> Result<bool> {
+        self.held += 1;
+        let ready = match &mut self.aux {
+            Some(dec) => match (self.main.decode(main)?, dec.decode(aux)?) {
+                (Some(_), Some(_)) => true,
+                (None, None) => false,
+                _ => {
+                    return Err(Error::Unsupported(
+                        "main and aux streams fell out of step".into(),
+                    ))
+                }
+            },
+            None => self.main.decode(main)?.is_some(),
+        };
+        if ready {
+            self.held = self.held.saturating_sub(1);
+        }
+        Ok(ready)
     }
 
     /// Drain the picture still buffered in the decoders, to put it on screen
@@ -745,6 +784,41 @@ mod tests {
             px.copy_from_slice(&[v, v, v, 255]);
         }
         out
+    }
+
+    #[test]
+    fn decode_discard_keeps_dpb_valid_for_following_p_frame() {
+        let (w, h) = (64, 64);
+        let settings = EncoderSettings {
+            width: w,
+            height: h,
+            bitrate: 2_000_000,
+            framerate: 30,
+        };
+        let mut enc = Encoder::new(settings, true).unwrap();
+        let mut dec = Decoder::new(true, w, h).unwrap();
+        let f0 = enc
+            .encode_bgra(&synthetic_bgra(w as usize, h as usize, 0), true)
+            .unwrap();
+        let f1 = enc
+            .encode_bgra(&synthetic_bgra(w as usize, h as usize, 1), false)
+            .unwrap();
+        let f2 = enc
+            .encode_bgra(&synthetic_bgra(w as usize, h as usize, 2), false)
+            .unwrap();
+
+        let _ = dec
+            .decode_discard(&f0.main, f0.aux.as_deref().unwrap())
+            .unwrap();
+        let _ = dec
+            .decode_discard(&f1.main, f1.aux.as_deref().unwrap())
+            .unwrap();
+        let out = dec
+            .decode(&f2.main, f2.aux.as_deref().unwrap())
+            .unwrap()
+            .or_else(|| dec.flush().unwrap())
+            .expect("P-frame decoded after discard");
+        assert_eq!((out.width, out.height), (w, h));
     }
 
     fn rgb_channels(bgra: &[u8]) -> Vec<u8> {
