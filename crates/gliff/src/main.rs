@@ -7,6 +7,8 @@
 
 mod clipboard;
 mod clipboard_ui;
+mod cua;
+mod cua_ui;
 mod keymap;
 mod net;
 mod paintable;
@@ -44,9 +46,16 @@ const APP_NAME: &str = "gliff";
 #[command(
     name = APP_NAME,
     version,
-    about = "Remote-desktop a Hyprland session over ssh"
+    about = "Remote-desktop a Hyprland session over ssh",
+    // `gliff <host>` must keep working for any host, so the window's options
+    // and `gliff mcp` never mix, and there is no `help` subcommand to shadow
+    // a host of that name.
+    args_conflicts_with_subcommands = true,
+    disable_help_subcommand = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// `user@host` to ssh to and spawn gliff-server. Without it the window
     /// opens with a tab for each machine connected to before, or with the
     /// address bar focused when there are none.
@@ -85,6 +94,14 @@ struct Cli {
     /// the GLIFF_VIDEO environment variable.
     #[arg(long, value_parser = ["gpu", "cpu"])]
     video: Option<String>,
+}
+
+#[derive(clap::Subcommand, Clone, Debug, PartialEq, Eq)]
+enum Command {
+    /// Computer use: serve a host's cua-driver to an MCP client (Claude
+    /// Code, Codex, Cursor, T3 Code) over ssh, or manage it with a flag.
+    /// A host literally named `mcp` connects with `gliff -- mcp`.
+    Mcp(cua::McpArgs),
 }
 
 /// Everything the UI shares with its callbacks.
@@ -146,6 +163,8 @@ struct App {
     config_path: PathBuf,
     cli: Cli,
     keymap: keymap::Keymap,
+    /// The header's computer-use popover, for the shown ssh machine.
+    cua: cua_ui::CuaControl,
 }
 
 /// One connection to a machine. Every session keeps streaming while the
@@ -236,10 +255,18 @@ impl Session {
 }
 
 fn main() -> glib::ExitCode {
+    let cli = Cli::parse();
+    if let Some(Command::Mcp(args)) = &cli.command {
+        // An MCP client reads JSON-RPC on stdout: logs go to stderr.
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .init();
+        std::process::exit(cua::run(args));
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    let cli = Cli::parse();
     // GTK uses the program name as the Wayland app ID.
     glib::set_prgname(Some(APP_NAME));
     let app = adw::Application::builder().build();
@@ -348,6 +375,8 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     header.pack_start(&add_revealer);
     header.pack_end(&fullscreen_btn);
     header.pack_end(&stats_btn);
+    let cua = cua_ui::CuaControl::new();
+    header.pack_end(cua.widget());
 
     let stats = gtk::Label::builder()
         .halign(gtk::Align::Start)
@@ -445,6 +474,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         config_path: Config::default_path(),
         cli: cli.clone(),
         keymap: keymap::watch(),
+        cua,
     });
 
     install_input_handlers(&ui, &video, &window, hotkey);
@@ -996,6 +1026,10 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
         }
     }
     ui.window.set_title(Some(&window_title(&s.endpoint)));
+    ui.cua.set_remote(match &s.endpoint {
+        Endpoint::Ssh(t) => Some(cua_ui::Remote::from(t)),
+        Endpoint::Tcp(_) => None,
+    });
     show_status(ui, &s.status.borrow());
     ui.stats.set_text(&s.stats.borrow());
     match &*s.last_frame.borrow() {
@@ -1017,6 +1051,7 @@ fn show_nothing(ui: &Rc<App>) {
     let previous = ui.active.take();
     revoke_local_offer(previous.as_ref(), ui.cli.no_clipboard);
     ui.window.set_title(Some("Gliff"));
+    ui.cua.set_remote(None);
     show_status(ui, "Not connected");
     ui.stats.set_text("");
     ui.frame.clear();
@@ -2795,5 +2830,171 @@ mod trackpad_tests {
         let codes: Vec<u32> = (1..=11).map(super::evdev_button).collect();
         assert_eq!(&codes[..3], [0x110, 0x112, 0x111]);
         assert_eq!(&codes[7..], [0x113, 0x114, 0x115, 0x116]);
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::{Cli, Command};
+    use crate::cua::{McpArgs, DEFAULT_SERVER_BIN};
+    use clap::{CommandFactory, Parser};
+    use gliff_cua::CuaCommand;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("gliff").chain(args.iter().copied()))
+    }
+
+    fn mcp(args: &[&str]) -> McpArgs {
+        let mut full = vec!["mcp"];
+        full.extend_from_slice(args);
+        match parse(&full).unwrap().command {
+            Some(Command::Mcp(m)) => m,
+            None => panic!("{args:?} is not gliff mcp"),
+        }
+    }
+
+    fn mcp_defaults(host: &str) -> McpArgs {
+        McpArgs {
+            host: host.into(),
+            status: false,
+            install: false,
+            cua_version: None,
+            stop: false,
+            config: false,
+            json: false,
+            server_bin: DEFAULT_SERVER_BIN.into(),
+        }
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_bare_gliff_opens_the_window() {
+        let cli = parse(&[]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.host.is_none());
+        assert!(cli.connect.is_empty());
+        assert_eq!(cli.server_bin, "gliff-server");
+        assert_eq!(cli.release_hotkey, "shift+escape");
+    }
+
+    #[test]
+    fn every_window_invocation_still_parses() {
+        let cli = parse(&["user@host"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.host.as_deref(), Some("user@host"));
+
+        let cli = parse(&["--headless", "user@host"]).unwrap();
+        assert!(cli.headless);
+        assert_eq!(cli.host.as_deref(), Some("user@host"));
+
+        let cli = parse(&["user@host", "--headless", "--show-local-pointer"]).unwrap();
+        assert!(cli.headless && cli.show_local_pointer);
+
+        let cli = parse(&["--output", "DP-1", "user@host"]).unwrap();
+        assert_eq!(cli.output.as_deref(), Some("DP-1"));
+
+        let cli = parse(&["--connect", "127.0.0.1:9000", "--connect", "[::1]:9001"]).unwrap();
+        assert_eq!(cli.connect, ["127.0.0.1:9000", "[::1]:9001"]);
+        assert!(cli.host.is_none());
+
+        let cli = parse(&[
+            "--no-clipboard",
+            "--server-bin",
+            "~/.local/bin/gliff-server",
+            "--release-hotkey",
+            "double-escape",
+            "--video",
+            "cpu",
+            "box",
+        ])
+        .unwrap();
+        assert!(cli.no_clipboard);
+        assert_eq!(cli.server_bin, "~/.local/bin/gliff-server");
+        assert_eq!(cli.release_hotkey, "double-escape");
+        assert_eq!(cli.video.as_deref(), Some("cpu"));
+        assert_eq!(cli.host.as_deref(), Some("box"));
+    }
+
+    #[test]
+    fn hosts_that_look_like_words_are_still_hosts() {
+        for host in ["mcphost", "help", "mcp.lan", "user@mcp"] {
+            let cli = parse(&[host]).unwrap();
+            assert!(cli.command.is_none(), "{host}");
+            assert_eq!(cli.host.as_deref(), Some(host));
+        }
+        // A host literally named `mcp` is reached after `--`.
+        let cli = parse(&["--", "mcp"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.host.as_deref(), Some("mcp"));
+    }
+
+    #[test]
+    fn window_option_errors_are_unchanged() {
+        for args in [
+            &["--headless", "--output", "DP-1", "h"][..],
+            &["--video", "fast", "h"],
+            &["h", "extra"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn gliff_mcp_forms_parse() {
+        assert_eq!(mcp(&["me@box"]), mcp_defaults("me@box"));
+        assert_eq!(mcp(&["me@box"]).command(), Some(CuaCommand::Mcp));
+
+        let m = mcp(&["--status", "me@box"]);
+        assert!(m.status && !m.json);
+        assert_eq!(m.command(), Some(CuaCommand::Status));
+        let m = mcp(&["me@box", "--status", "--json"]);
+        assert!(m.status && m.json);
+
+        let m = mcp(&["--install", "mac:2222"]);
+        assert_eq!(m.host, "mac:2222");
+        assert_eq!(m.command(), Some(CuaCommand::Install { version: None }));
+        let m = mcp(&["--install", "--cua-version", "0.73.7", "mac"]);
+        assert_eq!(
+            m.command(),
+            Some(CuaCommand::Install {
+                version: Some("0.73.7".into())
+            })
+        );
+
+        assert_eq!(mcp(&["--stop", "h"]).command(), Some(CuaCommand::Stop));
+        assert_eq!(
+            mcp(&["--stop", "--json", "h"]).command(),
+            Some(CuaCommand::Stop)
+        );
+        assert_eq!(mcp(&["--config", "h"]).command(), None);
+
+        let m = mcp(&["--server-bin", "~/.local/bin/gliff-server", "h"]);
+        assert_eq!(m.server_bin, "~/.local/bin/gliff-server");
+        assert_eq!(m.command(), Some(CuaCommand::Mcp));
+    }
+
+    #[test]
+    fn gliff_mcp_rejects_bad_combinations() {
+        for args in [
+            &["mcp"][..],
+            &["mcp", "--status"],
+            &["mcp", "--status", "--stop", "h"],
+            &["mcp", "--install", "--config", "h"],
+            &["mcp", "--cua-version", "0.73.7", "h"],
+            &["mcp", "--status", "--cua-version", "0.73.7", "h"],
+            &["mcp", "--install", "--cua-version", "1;reboot", "h"],
+            &["mcp", "--json", "h"],
+            &["mcp", "--config", "--json", "h"],
+            &["mcp", "h", "extra"],
+            &["mcp", "--headless", "h"],
+            &["--headless", "mcp", "h"],
+            &["--no-clipboard", "mcp", "h"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 }
