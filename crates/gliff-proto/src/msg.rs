@@ -34,10 +34,13 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE];
+pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_SCREEN_LOCK];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
+
+/// The client sends `ClientMsg::LockScreen` and `LockOnDisconnect`.
+pub const FEATURE_SCREEN_LOCK: &str = "screen-lock";
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -319,6 +322,17 @@ pub enum ClientMsg {
         caps: bool,
         #[n(1)]
         num: bool,
+    },
+    /// Lock the remote's screen now. Only to a server that lists
+    /// [`FEATURE_SCREEN_LOCK`].
+    #[n(18)]
+    LockScreen,
+    /// Lock the remote's screen when this connection ends, or not; off
+    /// until the client says otherwise.
+    #[n(19)]
+    LockOnDisconnect {
+        #[n(0)]
+        enabled: bool,
     },
 }
 
@@ -753,6 +767,8 @@ mod tests {
                 "820682182a1903e8",
             ),
             (ClientMsg::RequestKeyframe, "820780"),
+            (ClientMsg::LockScreen, "821280"),
+            (ClientMsg::LockOnDisconnect { enabled: true }, "821381f5"),
         ];
         for (msg, bytes) in client {
             assert_eq!(hex(&minicbor::to_vec(&msg).unwrap()), bytes, "{msg:?}");

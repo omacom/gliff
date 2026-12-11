@@ -287,13 +287,18 @@ where
         base_chroma: chroma,
         sent_fps_cap: start_fps,
         cursor_shape_id: 0,
+        lock_on_end: false,
+        last_heard: Instant::now(),
     };
 
+    let mut liveness = tokio::time::interval(LIVENESS_PING);
+    liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
                 Some(Inbound::Msg(msg)) => session.on_client_msg(msg).await?,
                 Some(Inbound::Clipboard(msg, payload)) => {
+                    session.last_heard = Instant::now();
                     // A host copy already queued counts before a client offer that crossed it.
                     while let Ok(ev) = clip_ev_rx.try_recv() {
                         clipboard.on_compositor_event(ev);
@@ -329,6 +334,15 @@ where
                     None => clip_open = false,
                 }
                 ControlFlow::Continue(())
+            }
+            _ = liveness.tick(), if session.lock_on_end => {
+                if session.last_heard.elapsed() > LIVENESS_TIMEOUT {
+                    tracing::info!("client stopped answering; ending the session");
+                    ControlFlow::Break(())
+                } else {
+                    session.writer.send(ServerMsg::Ping { t: now_ms() }, Vec::new());
+                    ControlFlow::Continue(())
+                }
             }
             ev = cap_rx.recv() => session.on_capture(ev)?,
             report = write_reports.recv() => {
@@ -549,6 +563,11 @@ struct Session {
     /// still reaches the client.
     sent_fps_cap: u32,
     cursor_shape_id: u32,
+    /// Lock the screen when the session ends, however it ends.
+    lock_on_end: bool,
+    /// When the client last sent anything, so one that vanished without
+    /// closing the connection still ends an armed session.
+    last_heard: Instant,
 }
 
 /// The session-wide fps ceiling; ladder levels cap below it.
@@ -566,9 +585,16 @@ const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;
+/// While the screen should lock when the connection ends, the client is
+/// pinged this often, and the session ends once it has been silent for the
+/// timeout: a client that loses power or its network never closes the
+/// connection.
+const LIVENESS_PING: Duration = Duration::from_secs(5);
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl Session {
     async fn on_client_msg(&mut self, msg: ClientMsg) -> Result<ControlFlow<()>> {
+        self.last_heard = Instant::now();
         match msg {
             ClientMsg::Bye => return Ok(ControlFlow::Break(())),
             ClientMsg::FrameAck { frame_id, .. } => {
@@ -683,6 +709,14 @@ impl Session {
                 self.inject(InputCmd::SetKeymap(keymap))
             }
             ClientMsg::Keymap { .. } => {}
+            ClientMsg::LockScreen => {
+                let instance = self.instance.clone();
+                tokio::task::spawn_blocking(move || lock_screen(&instance));
+            }
+            ClientMsg::LockOnDisconnect { enabled } => {
+                tracing::info!(enabled, "lock on disconnect");
+                self.lock_on_end = enabled;
+            }
             ClientMsg::Locks { caps, num } => {
                 tracing::debug!(caps, num, "client locks");
                 self.inject(InputCmd::SetLocks { caps, num })
@@ -1603,6 +1637,21 @@ impl Drop for KeepAwake {
 impl Drop for Session {
     fn drop(&mut self) {
         self.inject(InputCmd::ReleaseAll);
+        if self.lock_on_end {
+            lock_screen(&self.instance);
+        }
+    }
+}
+
+/// Lock the screen from the compositor, so the lock runs in the graphical
+/// session's environment rather than ssh's: Omarchy locks through its shell,
+/// which does not answer logind, and other desktops through logind's Lock
+/// signal, which their idle daemon answers (hypridle runs its `lock_cmd`).
+fn lock_screen(instance: &hypr_ipc::Instance) {
+    const LOCK: &str = "if command -v omarchy-system-lock >/dev/null; then omarchy-system-lock; else loginctl lock-session auto; fi";
+    match instance.exec(LOCK) {
+        Ok(()) => tracing::info!("screen lock started"),
+        Err(e) => tracing::warn!(error = %e, "the compositor did not start the screen lock"),
     }
 }
 

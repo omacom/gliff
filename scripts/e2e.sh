@@ -17,6 +17,9 @@
 #  10. a keymap sent mid-session is the one the compositor serves its clients
 #  11. a keymap change mid-session reaches clients behind an input method
 #      (fcitx5), when fcitx5 and foot are installed
+#  13. the remote's screen locks when asked, and when a connection that
+#      asked for it ends or goes silent, from the compositor's session
+#      (through a stand-in omarchy-system-lock)
 #
 # Exits non-zero on the first failure.
 set -uo pipefail
@@ -55,8 +58,16 @@ hl.config({
     },
 })
 HYPR
+# The compositor finds the stand-in lock command of section 13 on its PATH,
+# and only the compositor does.
+LOCKDIR=$(mktemp -d); LOCKCALLS="$LOCKDIR/calls"; touch "$LOCKCALLS"
+cat >"$LOCKDIR/omarchy-system-lock" <<LOCK
+#!/bin/sh
+echo "lock \$WAYLAND_DISPLAY \$HYPRLAND_INSTANCE_SIGNATURE" >>"$LOCKCALLS"
+LOCK
+chmod +x "$LOCKDIR/omarchy-system-lock"
 before=$(ls "$XDG_RUNTIME_DIR/hypr" 2>/dev/null)
-WAYLAND_DISPLAY="$WAYLAND_DISPLAY" HYPRLAND_INSTANCE_SIGNATURE= setsid Hyprland -c "$CONF" >/tmp/gliff-e2e-hypr.log 2>&1 &
+PATH="$LOCKDIR:$PATH" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" HYPRLAND_INSTANCE_SIGNATURE= setsid Hyprland -c "$CONF" >/tmp/gliff-e2e-hypr.log 2>&1 &
 sleep 6
 # The nested instance is the directory that was not there before we started it.
 NEST_SIG=$(comm -13 <(echo "$before" | sort) <(ls "$XDG_RUNTIME_DIR/hypr" | sort) | head -1)
@@ -374,5 +385,56 @@ inhibits=$(grep -c "compositor shortcut inhibit" "$ilog")
     || fail "$inhibits shortcut-inhibit notifications for $focused focus changes"
 rm -rf "$ixdg" "$txdg" "$ilog"
 echo "   shortcut inhibit PASS"
+
+echo "== 13. screen lock, now and on disconnect =="
+# The server runs with what ssh gives it: no graphical session, and lock
+# commands of its own that the lock must not reach.
+outside=$(mktemp -d)
+for cmd in omarchy-system-lock loginctl; do
+    printf '#!/bin/sh\necho "%s $*" >>"%s/calls"\n' "$cmd" "$outside" >"$outside/$cmd"
+    chmod +x "$outside/$cmd"
+done
+touch "$outside/calls"
+lock_server() {
+    env -u WAYLAND_DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE PATH="$outside:$PATH" \
+        "$SERVER" --listen 127.0.0.1:9051 --headless --instance "$NEST_SIG" >/tmp/gliff-e2e-lock-server.log 2>&1 &
+    lsp=$!; PIDS+=("$lsp"); sleep 2
+}
+locks() { grep -cx "lock $WAYLAND_DISPLAY $NEST_SIG" "$LOCKCALLS"; }
+lock_state() { echo "compositor: $(tr '\n' ';' <"$LOCKCALLS") server: $(tr '\n' ';' <"$outside/calls")"; }
+run_lock_case() {
+    local send=$1
+    lock_server
+    damage & local dp=$!; PIDS+=("$dp")
+    GLIFF_SEND_LOCK=$send timeout 20 $PROBE --video "$CLIENT_VIDEO" serve-test --connect 127.0.0.1:9051 --frames 8 >/tmp/gliff-e2e-lock-client.log 2>&1 \
+        || fail "lock client ($send): $(tail -2 /tmp/gliff-e2e-lock-client.log | tr '\n' ' ')"
+    for _ in $(seq 1 30); do kill -0 "$lsp" 2>/dev/null || break; sleep 0.2; done
+    kill "$dp" "$lsp" 2>/dev/null; sleep 1
+}
+wait_locks() { for _ in $(seq 1 "$2"); do [ "$(locks)" = "$1" ] && return 0; sleep 0.2; done; return 1; }
+# A client that arms the lock and then stays connected without a word.
+silent_client() {
+    damage & ldp=$!; PIDS+=("$ldp")
+    GLIFF_SEND_LOCK=silent $PROBE --video "$CLIENT_VIDEO" serve-test --connect 127.0.0.1:9051 --frames 8 >/tmp/gliff-e2e-lock-client.log 2>&1 &
+    lcp=$!; PIDS+=("$lcp")
+    for _ in $(seq 1 50); do grep -q SILENT /tmp/gliff-e2e-lock-client.log && break; sleep 0.2; done
+    grep -q SILENT /tmp/gliff-e2e-lock-client.log || fail "the silent client never armed the lock"
+}
+run_lock_case now
+wait_locks 1 25 || fail "LockScreen did not lock the session ($(lock_state))"
+run_lock_case ""
+sleep 1; [ "$(locks)" = 1 ] || fail "a connection that did not ask locked the screen ($(lock_state))"
+run_lock_case disconnect
+wait_locks 2 25 || fail "LockOnDisconnect did not lock when the connection ended ($(lock_state))"
+# A client that goes silent without closing the connection, as one that
+# lost power would, must still lock the screen.
+lock_server
+silent_client
+wait_locks 3 150 || fail "a silent client did not lock the screen ($(lock_state); $(tail -2 /tmp/gliff-e2e-lock-client.log | tr '\n' ' '))"
+kill -0 "$lcp" 2>/dev/null || fail "the silent client ended before the lock: $(tail -2 /tmp/gliff-e2e-lock-client.log | tr '\n' ' ')"
+kill "$lcp" "$ldp" "$lsp" 2>/dev/null; sleep 1
+[ -s "$outside/calls" ] && fail "the lock ran outside the graphical session ($(lock_state))"
+rm -rf "$outside" "$LOCKDIR"
+echo "   screen lock PASS"
 
 echo "E2E PASS: all checks passed"
