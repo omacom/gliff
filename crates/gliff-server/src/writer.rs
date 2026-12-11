@@ -53,7 +53,7 @@ impl Queue {
                     ServerMsg::CursorShape { .. } | ServerMsg::CursorPos { .. }
                 )
             }),
-            ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } => {
+            ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } | ServerMsg::Ping { .. } => {
                 self.packets.retain(|(queued, _)| {
                     std::mem::discriminant(queued) != std::mem::discriminant(&msg)
                 });
@@ -209,6 +209,16 @@ mod tests {
             },
             Vec::new(),
         )
+    }
+
+    #[test]
+    fn liveness_pings_queue_and_coalesce_to_the_newest() {
+        let mut queue = Queue::default();
+        for t in 0..100 {
+            queue.push(ServerMsg::Ping { t }, Vec::new());
+        }
+        assert_eq!(queue.packets.len(), 1);
+        assert!(matches!(queue.packets[0].0, ServerMsg::Ping { t: 99 }));
     }
 
     #[test]

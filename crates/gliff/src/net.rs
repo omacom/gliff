@@ -49,6 +49,20 @@ const MAX_CURSOR: u32 = 1024;
 /// How long a failed write waits for a notice the server sent before it
 /// closed; by then the notice has already arrived, so this is generous.
 const LAST_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+/// How often the client pings the host mid-session. Every server release
+/// answers a `ClientMsg::Ping` with a `Pong`, so a still screen still
+/// produces traffic.
+const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the host may send nothing at all before the connection counts
+/// as lost. After the client wakes from sleep its old connection looks open
+/// but is dead, and TCP alone takes minutes to say so; meanwhile the window
+/// shows a frozen picture and keeps the keyboard. Three missed pings.
+const HOST_SILENCE_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether a host last heard from at `last_heard` counts as gone at `now`.
+fn host_gone(last_heard: tokio::time::Instant, now: tokio::time::Instant) -> bool {
+    now.saturating_duration_since(last_heard) > HOST_SILENCE_LIMIT
+}
 
 /// A decoded frame with the geometry it was configured under, so the UI
 /// never paints a frame with another configuration's view or scale (frames
@@ -682,9 +696,31 @@ where
     // Geometry of the picture the GPU decoder holds, for a redraw: a
     // geometry-only StreamConfig may have moved `view` on since.
     let mut last_gpu_geometry: Option<Geometry> = None;
+    let mut last_heard = tokio::time::Instant::now();
+    // Between messages the liveness tick below notices a silent host; within
+    // one (a frame's payload, a cursor shape, a clipboard chunk) the reads
+    // themselves must give up, or a host that stops mid-frame freezes the
+    // picture with the keyboard still captured.
+    reader.set_idle_limit(Some(HOST_SILENCE_LIMIT));
+    let mut liveness =
+        tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let read = tokio::select! {
-            read = reader.read_msg::<ServerMsg>() => read,
+            read = reader.read_msg::<ServerMsg>() => {
+                last_heard = tokio::time::Instant::now();
+                read
+            }
+            _ = liveness.tick() => {
+                if host_gone(last_heard, tokio::time::Instant::now()) {
+                    anyhow::bail!(
+                        "lost the connection: no reply from the host for {} s",
+                        last_heard.elapsed().as_secs()
+                    );
+                }
+                let _ = out_tx.send((ClientMsg::Ping { t: now_ms() }, Bytes::new()));
+                continue;
+            }
             // Only the UI closing ends it here: the input task also drops its
             // sender when a write fails, which the writes arm reports.
             Ok(()) = &mut ui_gone, if !ui_gone.is_terminated() => return Ok(()),
@@ -1359,8 +1395,28 @@ mod session_tests {
         F: FnOnce(FakeServer) -> Fut,
         Fut: Future<Output = ()>,
     {
+        run_session(false, WAIT, server)
+    }
+
+    /// As `with_session`, on a paused clock that jumps ahead whenever the
+    /// runtime is idle, for timeouts measured in tens of seconds; `budget`
+    /// is the clock time the session and the server may take.
+    fn with_session_paused<F, Fut>(budget: Duration, server: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(FakeServer) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        run_session(true, budget, server)
+    }
+
+    fn run_session<F, Fut>(paused: bool, budget: Duration, server: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(FakeServer) -> Fut,
+        Fut: Future<Output = ()>,
+    {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            .start_paused(paused)
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async move {
@@ -1388,7 +1444,7 @@ mod session_tests {
                 frames: frames_rx,
                 _keymap: keymap_tx,
             });
-            let ended = tokio::time::timeout(WAIT, async {
+            let ended = tokio::time::timeout(budget, async {
                 tokio::select! {
                     ended = &mut worker => Some(ended),
                     _ = server => None,
@@ -1424,6 +1480,62 @@ mod session_tests {
 
     fn connected(s: &Status) -> bool {
         matches!(s, Status::Connected { .. })
+    }
+
+    #[test]
+    fn a_silent_host_ends_the_session() {
+        let ended = with_session_paused(Duration::from_secs(120), |mut server| async move {
+            server.handshake(config((1920, 1080), (1920, 1080))).await;
+            server.statuses_until(connected).await;
+            // A host that went away without closing: it reads, but never
+            // answers. The client must notice on its own.
+            server.expect(|m| matches!(m, ClientMsg::Ping { .. })).await;
+            loop {
+                let _ = server.rd.read_msg::<ClientMsg>().await;
+            }
+        });
+        let e = ended.expect_err("a silent host ends the session");
+        assert!(e.to_string().contains("lost the connection"), "{e}");
+    }
+
+    #[test]
+    fn a_host_that_answers_pings_keeps_a_still_session() {
+        let ended = with_session_paused(Duration::from_secs(120), |mut server| async move {
+            server.handshake(config((1920, 1080), (1920, 1080))).await;
+            server.statuses_until(connected).await;
+            // A still screen: no frames, only Pongs, for four silence limits.
+            let until = tokio::time::Instant::now() + HOST_SILENCE_LIMIT * 4;
+            let mut pings = 0;
+            while tokio::time::Instant::now() < until {
+                let msg = tokio::time::timeout_at(until, server.rd.read_msg::<ClientMsg>()).await;
+                if let Ok(Ok(ClientMsg::Ping { t })) = msg {
+                    pings += 1;
+                    server
+                        .wr
+                        .write_msg(&ServerMsg::Pong {
+                            t,
+                            server_now_ms: 0,
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+            assert!(pings >= 10, "pings: {pings}");
+        });
+        ended.expect("the session outlives the silence limit");
+    }
+
+    #[test]
+    fn host_silence_counts_only_past_the_limit() {
+        let heard = tokio::time::Instant::now();
+        assert!(!host_gone(heard, heard + PING_INTERVAL));
+        assert!(!host_gone(heard, heard + HOST_SILENCE_LIMIT));
+        assert!(host_gone(
+            heard,
+            heard + HOST_SILENCE_LIMIT + Duration::from_millis(1)
+        ));
+        assert!(!host_gone(heard + PING_INTERVAL, heard));
+        assert!(HOST_SILENCE_LIMIT >= PING_INTERVAL * 3);
     }
 
     #[test]

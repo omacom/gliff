@@ -734,6 +734,9 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                     scaled = if session.headless { scale_milli == 2000 } else { w <= 800 && h <= 600 && scale_milli < 1000 };
                 }
                 ServerMsg::CursorShape { argb_len, .. } => { let _ = reader.read_payload(argb_len).await?; }
+                // The server ends a session that sends nothing for a while; on a
+                // still screen there are no frames to acknowledge, so answer its pings.
+                ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
                 // The server offers its selection; ask for one item and keep it once complete.
                 ServerMsg::ClipboardOffer { serial, mime_types, files, .. } => {
                     recv_serial = serial;

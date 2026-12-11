@@ -255,6 +255,13 @@ images arrive.
   Hyprland's queue while `output remove` arrives on the hyprctl socket, and
   Hyprland can handle the remove first. The capture thread therefore ends
   with a roundtrip, which blocks until Hyprland has processed the destroys.
+  Physical monitors hit the same path, and gliff cannot order that: when
+  every monitor disconnects at once (a monitor switching to another input,
+  say), Hyprland adds its `FALLBACK` output, a workspace change re-renders
+  the cursor, and `beginRender` aborts on the new output (SIGABRT, 0.56.2).
+  It also happens with no one watching, if a client that went to sleep
+  still holds the cursor session. Ending sessions with a silent client
+  after 15 s keeps that window short.
 
 ## Hyprland with the Lua config (Omarchy)
 

@@ -244,6 +244,14 @@ where
 
     let mut msg_rx = spawn_reader(reader);
     let (writer, mut write_reports) = Writer::spawn(writer);
+    // Liveness: a client that went to sleep (a closed laptop lid) sends
+    // nothing and leaves the connection open until TCP gives up, minutes
+    // later, keeping the capture sessions alive meanwhile. Ping it, and end
+    // the session once nothing at all has come back for a while.
+    let mut last_heard = Instant::now();
+    let mut liveness =
+        tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     capturer.request_frame().ok();
     let first_frame_deadline =
@@ -292,8 +300,12 @@ where
     loop {
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
-                Some(Inbound::Msg(msg)) => session.on_client_msg(msg).await?,
+                Some(Inbound::Msg(msg)) => {
+                    last_heard = Instant::now();
+                    session.on_client_msg(msg).await?
+                }
                 Some(Inbound::Clipboard(msg, payload)) => {
+                    last_heard = Instant::now();
                     // A host copy already queued counts before a client offer that crossed it.
                     while let Ok(ev) = clip_ev_rx.try_recv() {
                         clipboard.on_compositor_event(ev);
@@ -339,6 +351,20 @@ where
                     session.ctl.note_writer_blocked();
                 }
                 ControlFlow::Continue(())
+            }
+            _ = liveness.tick() => {
+                if client_gone(last_heard, Instant::now()) {
+                    // No notice to the client: it is not listening, and
+                    // when it wakes it should reconnect, not stop.
+                    tracing::warn!(
+                        silent_s = last_heard.elapsed().as_secs(),
+                        "client stopped responding; ending the session"
+                    );
+                    ControlFlow::Break(())
+                } else {
+                    session.writer.send(ServerMsg::Ping { t: now_ms() }, Vec::new());
+                    ControlFlow::Continue(())
+                }
             }
             // The one-shot first-frame rescue: a static screen produces no
             // damage, so the capture never completes; retry it once with
@@ -563,6 +589,19 @@ const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
 /// How long a session the host ends waits for the client to take the notice,
 /// so a dead link cannot hold the exit.
 const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
+/// How often the server pings the client mid-session.
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+/// How long the client may send nothing at all (not even a Pong) before
+/// the session ends. Three missed pings: long enough for a congested link,
+/// short enough that a sleeping client does not hold the capture for
+/// minutes. Every client release answers a Ping at any point in a session.
+const CLIENT_SILENCE_LIMIT: Duration = Duration::from_secs(15);
+
+/// Whether a client last heard from at `last_heard` counts as gone at `now`.
+fn client_gone(last_heard: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_heard) > CLIENT_SILENCE_LIMIT
+}
+
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;
@@ -2044,6 +2083,26 @@ fn stream_limit(encoder: (u32, u32), caps: &ClientCaps) -> Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_is_gone_only_after_the_silence_limit() {
+        let heard = Instant::now();
+        assert!(!client_gone(heard, heard));
+        assert!(!client_gone(heard, heard + PING_INTERVAL));
+        assert!(!client_gone(heard, heard + CLIENT_SILENCE_LIMIT));
+        assert!(client_gone(
+            heard,
+            heard + CLIENT_SILENCE_LIMIT + Duration::from_millis(1)
+        ));
+        // A clock read before `last_heard` (a message landed mid-tick) is
+        // not silence.
+        assert!(!client_gone(heard + PING_INTERVAL, heard));
+    }
+
+    #[test]
+    fn the_silence_limit_spans_several_pings() {
+        assert!(CLIENT_SILENCE_LIMIT >= PING_INTERVAL * 3);
+    }
 
     #[tokio::test]
     async fn a_setup_failure_after_a_signal_reports_the_host_ending() {
