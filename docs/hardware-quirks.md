@@ -266,6 +266,12 @@ headless` and `output remove` are hyprctl commands and work with both config
 types. The server reads back the mode Hyprland applied instead of assuming
 the request took effect.
 
+A config reload (`hyprctl reload`) discards the runtime monitor rule, from
+`keyword monitor` and `eval hl.monitor` alike, and the headless output falls
+back to its default mode, so every captured frame stops matching the
+session's size. The server then sets the mode again. A reload that changes
+only the scale is not noticed.
+
 ## Hyper-V guests (no render node)
 
 A Hyper-V guest has only the `hyperv_drm` display node (`/dev/dri/card1`)
