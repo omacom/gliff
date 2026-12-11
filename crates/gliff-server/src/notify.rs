@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dbus::arg::{RefArg, Variant};
 use dbus::blocking::Connection;
@@ -25,6 +25,9 @@ const BUS: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(100);
+/// Suppress duplicate identical failure notifications while the previous one
+/// is still open and newer than this window.
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// Start the notification thread. Every report sent to the first sender
 /// becomes, or updates, one notification per job; a Cancel pressed on one
@@ -85,7 +88,8 @@ fn run(reports: Receiver<(u32, Progress)>, cancels: UnboundedSender<u32>) -> dbu
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             };
-            let Some(replaces) = notes.lock().unwrap().slot_for(job, &p) else {
+            let now = Instant::now();
+            let Some(replaces) = notes.lock().unwrap().slot_for(job, &p, now) else {
                 continue;
             };
             let note = render(&p);
@@ -109,7 +113,7 @@ fn run(reports: Receiver<(u32, Progress)>, cancels: UnboundedSender<u32>) -> dbu
                 ),
             );
             match sent {
-                Ok((id,)) => notes.lock().unwrap().shown(job, id, p.is_final()),
+                Ok((id,)) => notes.lock().unwrap().shown(job, id, &p, Instant::now()),
                 Err(e) => tracing::debug!(error = %e, "clipboard notification failed"),
             }
         }
@@ -117,35 +121,79 @@ fn run(reports: Receiver<(u32, Progress)>, cancels: UnboundedSender<u32>) -> dbu
     }
 }
 
+struct FailureNote {
+    id: u32,
+    label: String,
+    error: String,
+    at: Instant,
+}
+
 /// Which notification shows which job. A notification the user closed stays
-/// closed: its job is not shown again unless it fails.
+/// closed: its job is not shown again unless it fails. Failure notifications
+/// share a single slot across jobs so repeated paste failures update one
+/// notification instead of flooding the desktop.
 #[derive(Default)]
 struct Notes {
     by_job: HashMap<u32, u32>,
     by_note: HashMap<u32, u32>,
     silenced: Vec<u32>,
+    last_failure: Option<FailureNote>,
 }
 
 impl Notes {
     /// The notification id to replace for this report, or `None` to skip it.
-    fn slot_for(&mut self, job: u32, p: &Progress) -> Option<u32> {
+    fn slot_for(&mut self, job: u32, p: &Progress, now: Instant) -> Option<u32> {
         if self.silenced.contains(&job) {
             if matches!(p.state, State::Failed(_)) {
                 self.silenced.retain(|&j| j != job);
-                return Some(0);
+            } else {
+                if p.is_final() {
+                    self.silenced.retain(|&j| j != job);
+                }
+                return None;
             }
-            return None;
         }
-        Some(self.by_job.get(&job).copied().unwrap_or(0))
+        if let Some(&id) = self.by_job.get(&job) {
+            return Some(id);
+        }
+        if let State::Failed(ref err) = p.state {
+            if let Some(ref last) = self.last_failure {
+                if last.label == p.label
+                    && last.error == *err
+                    && now.saturating_duration_since(last.at) < FAILURE_COOLDOWN
+                {
+                    return None;
+                }
+                return Some(last.id);
+            }
+        }
+        Some(0)
     }
 
-    fn shown(&mut self, job: u32, note: u32, done: bool) {
-        if done {
+    fn shown(&mut self, job: u32, note: u32, p: &Progress, now: Instant) {
+        if p.is_final() {
             if let Some(old) = self.by_job.remove(&job) {
                 self.by_note.remove(&old);
             }
+            if let State::Failed(ref err) = p.state {
+                self.last_failure = Some(FailureNote {
+                    id: note,
+                    label: p.label.clone(),
+                    error: err.clone(),
+                    at: now,
+                });
+            } else if self.last_failure.as_ref().is_some_and(|f| f.id == note) {
+                self.last_failure = None;
+            }
         } else {
-            self.by_job.insert(job, note);
+            if self.last_failure.as_ref().is_some_and(|f| f.id == note) {
+                self.last_failure = None;
+            }
+            if let Some(old) = self.by_job.insert(job, note) {
+                if old != note {
+                    self.by_note.remove(&old);
+                }
+            }
             self.by_note.insert(note, job);
         }
     }
@@ -158,6 +206,9 @@ impl Notes {
         if let Some(job) = self.by_note.remove(&note) {
             self.by_job.remove(&job);
             self.silenced.push(job);
+        }
+        if self.last_failure.as_ref().is_some_and(|f| f.id == note) {
+            self.last_failure = None;
         }
     }
 }
@@ -201,7 +252,7 @@ fn render(p: &Progress) -> Note {
             timeout: -1,
         },
         State::Failed(e) => {
-            hints.push(("urgency", Box::new(2u8)));
+            hints.push(("urgency", Box::new(1u8)));
             Note {
                 summary: format!("Paste of {} failed", p.label),
                 body: e.clone(),
@@ -227,6 +278,16 @@ mod tests {
         }
     }
 
+    fn failed(label: &str, err: &str) -> Progress {
+        Progress {
+            label: label.into(),
+            done: 0,
+            total: None,
+            rate: 0.0,
+            state: State::Failed(err.into()),
+        }
+    }
+
     fn hint_i32(n: &Note, key: &str) -> Option<i32> {
         n.hints
             .iter()
@@ -247,16 +308,91 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_paste_uses_normal_urgency() {
+        let n = render(&failed("text", "io: Broken pipe"));
+        assert_eq!(n.summary, "Paste of text failed");
+        assert_eq!(n.body, "io: Broken pipe");
+        assert_eq!(hint_i32(&n, "urgency"), Some(1));
+        assert_eq!(n.timeout, -1);
+    }
+
+    #[test]
     fn a_dismissed_job_is_only_shown_again_when_it_fails() {
         let mut notes = Notes::default();
-        assert_eq!(notes.slot_for(7, &running(None)), Some(0));
-        notes.shown(7, 42, false);
-        assert_eq!(notes.slot_for(7, &running(None)), Some(42));
+        let t0 = Instant::now();
+        let run = running(None);
+        assert_eq!(notes.slot_for(7, &run, t0), Some(0));
+        notes.shown(7, 42, &run, t0);
+        assert_eq!(notes.slot_for(7, &run, t0), Some(42));
         assert_eq!(notes.job_of(42), Some(7));
         notes.dismissed(42);
-        assert_eq!(notes.slot_for(7, &running(None)), None);
-        let mut failed = running(None);
-        failed.state = State::Failed("gone".into());
-        assert_eq!(notes.slot_for(7, &failed), Some(0));
+        assert_eq!(notes.slot_for(7, &run, t0), None);
+        let err = failed("photos", "gone");
+        assert_eq!(notes.slot_for(7, &err, t0), Some(0));
+
+        // Finishing a silenced job clears it from the silenced list without showing.
+        assert_eq!(notes.slot_for(8, &run, t0), Some(0));
+        notes.shown(8, 43, &run, t0);
+        notes.dismissed(43);
+        let mut done = running(None);
+        done.state = State::Done;
+        assert_eq!(notes.slot_for(8, &done, t0), None);
+        assert!(notes.silenced.is_empty());
+    }
+
+    #[test]
+    fn repeated_failures_across_jobs_dedupe_and_replace_in_place() {
+        let mut notes = Notes::default();
+        let t0 = Instant::now();
+        let pipe = failed("text", "io: Broken pipe");
+
+        // First failure opens a new notification.
+        assert_eq!(notes.slot_for(1, &pipe, t0), Some(0));
+        notes.shown(1, 10, &pipe, t0);
+
+        // Identical failure on a new job within the cooldown is suppressed.
+        let t1 = t0 + Duration::from_millis(200);
+        assert_eq!(notes.slot_for(2, &pipe, t1), None);
+
+        // A different failure updates the existing failure notification immediately.
+        let disk = failed("photos", "no space left");
+        assert_eq!(notes.slot_for(3, &disk, t1), Some(10));
+        notes.shown(3, 10, &disk, t1);
+
+        // After the cooldown, the same failure replaces the existing notification in-place.
+        let t2 = t1 + FAILURE_COOLDOWN;
+        assert_eq!(notes.slot_for(4, &disk, t2), Some(10));
+        notes.shown(4, 10, &disk, t2);
+
+        // Once the failure notification is dismissed, the next failure opens a fresh one.
+        notes.dismissed(10);
+        assert_eq!(notes.slot_for(5, &disk, t2), Some(0));
+    }
+
+    #[test]
+    fn a_running_job_replaces_its_own_progress_notification_when_it_fails() {
+        let mut notes = Notes::default();
+        let t0 = Instant::now();
+        let pipe = failed("text", "io: Broken pipe");
+
+        // An earlier fast failure is currently shown on notification 10.
+        assert_eq!(notes.slot_for(1, &pipe, t0), Some(0));
+        notes.shown(1, 10, &pipe, t0);
+
+        // A separate long-running job has its own progress bar on notification 42.
+        let run = running(Some(100));
+        assert_eq!(notes.slot_for(2, &run, t0), Some(0));
+        notes.shown(2, 42, &run, t0);
+
+        // When job 2 fails, even with the same error within cooldown, it must
+        // replace its own progress bar (42) so the bar does not stay stuck.
+        assert_eq!(notes.slot_for(2, &pipe, t0), Some(42));
+        notes.shown(2, 42, &pipe, t0);
+        assert_eq!(notes.job_of(42), None);
+
+        // Dismissing the earlier notification 10 does not clear the newer failure 42.
+        notes.dismissed(10);
+        let t1 = t0 + FAILURE_COOLDOWN;
+        assert_eq!(notes.slot_for(3, &pipe, t1), Some(42));
     }
 }
