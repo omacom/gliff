@@ -25,7 +25,7 @@ use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
 use gliff_transport::Framed;
 use gliff_vk::{DmabufPlane, EncodedFrame, Encoder, EncoderSettings, Gpu};
 
-use crate::rate::{cpu_rebuild_due, Ladder, LinkEstimator, RateController};
+use crate::rate::{cpu_rebuild_due, Ladder, LinkEstimator, RateController, LAN_RTT};
 use crate::writer::Writer;
 use hypr_capture::{CaptureConfig, CaptureEvent, CaptureMode, CapturedFrame, Capturer, SizeLimit};
 use hypr_input::{Axis as InAxis, Clipboard, ClipboardEvent, Input, InputCmd, InputConfig};
@@ -145,15 +145,21 @@ where
             features: features(),
         })
         .await?;
-    let ladder = Ladder::new(START_LEVEL);
-    let start_fps = ladder.level().fps_cap.min(MAX_FPS);
+    // The client answers a Ping at once during the handshake, so its Pong
+    // measures the link before encoder setup, and the encoder starts at
+    // the rate that round trip allows.
+    let (ping_sent, ping_t) = (Instant::now(), now_ms());
+    writer.write_msg(&ServerMsg::Ping { t: ping_t }).await?;
+    let handshake_rtt = await_pong(&mut reader, ping_sent).await?;
+    let ladder = Ladder::new(START_FPS);
+    let start_fps = ladder.rung().fps(MAX_FPS);
     let fps_cmd = start_fps;
     let on_gpu = matches!(video, VideoTier::Gpu(_));
-    let started = match VideoStart::open(video, &cfg, &caps, &output, fps_cmd) {
+    let started = match VideoStart::open(video, &cfg, &caps, &output, fps_cmd, handshake_rtt) {
         Ok(start) => Ok(start),
         Err(e) if on_gpu => {
             tracing::warn!(error = %format!("{e:#}"), "cannot start the GPU video pipeline; falling back to the CPU pipeline");
-            VideoStart::open(VideoTier::Cpu, &cfg, &caps, &output, fps_cmd)
+            VideoStart::open(VideoTier::Cpu, &cfg, &caps, &output, fps_cmd, handshake_rtt)
         }
         Err(e) => Err(e),
     };
@@ -166,9 +172,12 @@ where
         settings,
         encoder,
     } = report_setup(&mut writer, shutdown.as_mut(), started).await?;
-    // Pipelined behind HelloAck, never waited on: the Pong seeds the
-    // round-trip estimate, usually before the first frame ack arrives.
-    writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
+    // A Pong that missed the wait is read only after encoder, capture and
+    // input setup, which its round trip would count: ask again here, after
+    // the encoder, and seed from that answer instead.
+    if handshake_rtt.is_none() {
+        writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
+    }
     writer
         .write_msg(&stream_config(
             codec,
@@ -287,8 +296,14 @@ where
         base_chroma: chroma,
         sent_fps_cap: start_fps,
         cursor_shape_id: 0,
+        late_ping: handshake_rtt.is_none().then_some(ping_t),
     };
 
+    if let Some(rtt) = handshake_rtt {
+        session
+            .link
+            .seed_rtt(Instant::now(), rtt.as_secs_f64() * 1000.0);
+    }
     loop {
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
@@ -444,6 +459,25 @@ enum Inbound {
     Clipboard(ClipboardMsg, Bytes),
 }
 
+/// The round trip of the handshake Ping sent at `sent`, when its Pong
+/// arrives within [`LAN_RTT`]. The client sends the Pong before anything
+/// else; a later one is read and handled by the session as before.
+async fn await_pong<R>(reader: &mut Framed<R>, sent: Instant) -> Result<Option<Duration>>
+where
+    R: AsyncRead + Unpin,
+{
+    // `read_msg` keeps a partly read frame across a cancellation, so the
+    // timeout cannot break the framing.
+    let deadline = tokio::time::Instant::from_std(sent + LAN_RTT);
+    match tokio::time::timeout_at(deadline, reader.read_msg::<ClientMsg>()).await {
+        Err(_) => Ok(None),
+        Ok(msg) => match msg.context("read Pong")? {
+            ClientMsg::Pong { .. } => Ok(Some(sent.elapsed())),
+            other => anyhow::bail!("expected Pong before anything else, got {other:?}"),
+        },
+    }
+}
+
 /// Drain the socket on its own task so a burst of input (a mouse drag) can
 /// never starve frame capture and a blocked write can never block reads.
 /// Clipboard chunks are read here so the socket stays framed.
@@ -536,22 +570,24 @@ struct Session {
     next_refine_at: Instant,
     /// The one-shot first-frame recapture has fired.
     recaptured: bool,
-    /// Quality levels the link rate picks from: fps first, then chroma,
-    /// then resolution.
+    /// The quality the link rate pays for: fps first, then chroma, never
+    /// resolution.
     ladder: Ladder,
     /// The full-quality fit size (the client's view); the active stream is
-    /// this scaled by the ladder level.
+    /// always this size.
     base_stream: (u32, u32),
-    /// The chroma the handshake negotiated; a ladder level may reduce the
+    /// The chroma the handshake negotiated; a ladder rung may reduce the
     /// active `chroma` to Single420.
     base_chroma: ChromaMode,
-    /// The fps cap in the last StreamConfig, so a pace-only level change
+    /// The fps cap in the last StreamConfig, so a pace-only ladder step
     /// still reaches the client.
     sent_fps_cap: u32,
     cursor_shape_id: u32,
+    /// The handshake Ping whose Pong missed the wait; it seeds nothing.
+    late_ping: Option<u64>,
 }
 
-/// The session-wide fps ceiling; ladder levels cap below it.
+/// The session-wide fps ceiling; the ladder's rungs cap below it.
 const MAX_FPS: u32 = 60;
 /// Still-picture refinement: at most this many re-encodes of an unchanged
 /// frame, at least this far apart.
@@ -563,9 +599,9 @@ const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
 /// How long a session the host ends waits for the client to take the notice,
 /// so a dead link cannot hold the exit.
 const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
-/// The starting ladder level: 30 fps, full quality. It halves the first
-/// burst against level 0 while the controller measures available capacity.
-const START_LEVEL: usize = 1;
+/// The starting frame rate, at full quality. It holds the first burst down
+/// while the controller measures available capacity.
+const START_FPS: u32 = 30;
 
 impl Session {
     async fn on_client_msg(&mut self, msg: ClientMsg) -> Result<ControlFlow<()>> {
@@ -597,7 +633,7 @@ impl Session {
                 let dual = self.base_chroma == ChromaMode::Dual420;
                 let can_drop_aux = self.can_drop_aux();
                 let pixels = self.base_stream.0 as u64 * self.base_stream.1 as u64;
-                if let Some(level) = self.ladder.consider(
+                if let Some(rung) = self.ladder.consider(
                     now,
                     &self.link,
                     self.ctl.is_slow_start(),
@@ -608,7 +644,7 @@ impl Session {
                     MAX_FPS,
                 ) {
                     tracing::info!(
-                        level,
+                        aux = rung.aux,
                         fps_cap = self.fps_cap(),
                         rate_mbit = self
                             .link
@@ -668,6 +704,7 @@ impl Session {
                 },
                 Vec::new(),
             ),
+            ClientMsg::Pong { t } if self.late_ping == Some(t) => self.late_ping = None,
             ClientMsg::Pong { t } => {
                 let rtt_ms = now_ms().saturating_sub(t) as f64;
                 self.link.seed_rtt(Instant::now(), rtt_ms);
@@ -1012,9 +1049,9 @@ impl Session {
             && self.link_has_room()
     }
 
-    /// The ladder level's frame-rate ceiling, bounded by the session's.
+    /// The ladder rung's frame-rate ceiling, bounded by the session's.
     fn fps_cap(&self) -> u32 {
-        self.ladder.level().fps_cap.min(MAX_FPS)
+        self.ladder.rung().fps(MAX_FPS)
     }
 
     /// A rung may only drop the auxiliary stream when the client can
@@ -1024,10 +1061,10 @@ impl Session {
         self.caps.chroma.contains(&ChromaMode::Single420)
     }
 
-    /// The chroma the current ladder level allows, within what the client
+    /// The chroma the current ladder rung allows, within what the client
     /// advertised.
     fn active_chroma(&self) -> ChromaMode {
-        if self.ladder.level().aux || !self.can_drop_aux() {
+        if self.ladder.rung().aux || !self.can_drop_aux() {
             self.base_chroma
         } else {
             ChromaMode::Single420
@@ -1063,19 +1100,16 @@ impl Session {
     }
 
     /// The single choke point for stream geometry: derive the active stream
-    /// from the full-quality fit size (`base_stream`) and the ladder level.
+    /// from the full-quality fit size (`base_stream`) and the ladder rung.
     /// A change of size or chroma rebuilds the encoder; an fps-only change
     /// updates the rate without one. Returns false when the encoder
     /// rejected the geometry; the caller sends the StreamConfig on success.
     fn apply_stream_params(&mut self) -> Result<bool> {
         self.update_fps_cmd();
-        let level = self.ladder.level();
         let chroma = self.active_chroma();
-        let want = EncoderSettings::fit_extent(
-            ((self.base_stream.0 as f32 * level.scale) as u32).max(2) & !1,
-            ((self.base_stream.1 as f32 * level.scale) as u32).max(2) & !1,
-            self.encoder_max,
-        );
+        // The stream is always the full fit size: the ladder trades frame
+        // rate and chroma, never resolution.
+        let want = self.base_stream;
         if want == self.stream && chroma == self.chroma {
             self.apply_rate();
             return Ok(true);
@@ -1097,7 +1131,6 @@ impl Session {
                     height = want.1,
                     ?chroma,
                     fps_cap = self.fps_cap(),
-                    level = self.ladder.index(),
                     "stream reconfigured"
                 );
                 self.encoder = encoder;
@@ -1161,12 +1194,7 @@ impl Session {
         self.encoder_max = stream_limit(gliff_sw::Encoder::MAX_SIZE, &self.caps)?;
         self.base_stream =
             EncoderSettings::fit_extent(self.base_stream.0, self.base_stream.1, self.encoder_max);
-        let level = self.ladder.level();
-        self.stream = EncoderSettings::fit_extent(
-            ((self.base_stream.0 as f32 * level.scale) as u32).max(2) & !1,
-            ((self.base_stream.1 as f32 * level.scale) as u32).max(2) & !1,
-            self.encoder_max,
-        );
+        self.stream = self.base_stream;
         let streams = if self.chroma == ChromaMode::Dual420 {
             2
         } else {
@@ -1366,6 +1394,7 @@ impl VideoStart {
         caps: &ClientCaps,
         output: &SessionOutput,
         fps: u32,
+        handshake_rtt: Option<Duration>,
     ) -> Result<Self> {
         // The CPU tier defaults to one 4:2:0 stream: dual-stream 4:4:4
         // doubles the encode work, which the CPU pays for where the GPU
@@ -1390,12 +1419,15 @@ impl VideoStart {
             );
         }
         let streams = if chroma == ChromaMode::Dual420 { 2 } else { 1 };
-        let ctl = RateController::new(
+        let mut ctl = RateController::new(
             stream.0 as u64 * stream.1 as u64,
             streams,
             MAX_FPS,
             cfg.bitrate,
         );
+        if let Some(rtt) = handshake_rtt {
+            ctl.on_handshake_rtt(rtt);
+        }
         let settings = encoder_settings(
             stream.0,
             stream.1,
@@ -2046,6 +2078,22 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_prompt_pong_measures_the_round_trip() {
+        let (server, client) = tokio::io::duplex(4096);
+        let mut reader = Framed::new(server);
+        let mut client = Framed::new(client);
+        // Nothing within the wait: no round trip.
+        assert_eq!(await_pong(&mut reader, Instant::now()).await.unwrap(), None);
+
+        // A Pong in time gives the round trip.
+        client.write_msg(&ClientMsg::Pong { t: 1 }).await.unwrap();
+        assert!(await_pong(&mut reader, Instant::now())
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn a_setup_failure_after_a_signal_reports_the_host_ending() {
         for (signalled, code) in [(true, ERROR_ENDED_BY_HOST), (false, ERROR_SETUP)] {
             let (socket, peer) = tokio::io::duplex(1024);
@@ -2062,6 +2110,7 @@ mod tests {
             assert!(matches!(msg, ServerMsg::Error { code: c, .. } if c == code));
         }
     }
+
     #[test]
     fn slow_dpms_ipc_does_not_block_the_streaming_runtime() {
         let (started, ready) = std::sync::mpsc::channel();
