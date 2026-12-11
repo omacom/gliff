@@ -114,6 +114,10 @@ pub enum Status {
     Incompatible(String),
     /// The host ended the session on purpose, so it is not reconnected.
     EndedByHost(String),
+    /// The title of the app the session runs.
+    AppTitle(String),
+    /// The app the session runs has closed.
+    AppClosed,
     Closed,
 }
 
@@ -942,6 +946,12 @@ where
             ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } => {}
             ServerMsg::Error { code, message, .. } => return Err(server_error(code, message)),
             ServerMsg::HelloAck { .. } => {}
+            ServerMsg::AppTitle { title } => {
+                let _ = status.send(Status::AppTitle(title));
+            }
+            ServerMsg::AppClosed => {
+                let _ = status.send(Status::AppClosed);
+            }
             other => {
                 if let Ok(clip) = other.into_clipboard() {
                     let payload = match &clip {

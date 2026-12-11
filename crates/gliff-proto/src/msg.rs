@@ -34,10 +34,14 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE];
+pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_APP];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
+
+/// A session that runs one app on its private screen: the server sends
+/// `AppTitle` as the app's title changes and `AppClosed` when it is gone.
+pub const FEATURE_APP: &str = "app";
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -486,6 +490,16 @@ pub enum ServerMsg {
         #[n(0)]
         t: u64,
     },
+    /// The title of the app this session runs. Sent only to a client that
+    /// listed [`FEATURE_APP`].
+    #[n(17)]
+    AppTitle {
+        #[n(0)]
+        title: String,
+    },
+    /// The app this session runs closed its last window; the session ends.
+    #[n(18)]
+    AppClosed,
 }
 
 impl ServerMsg {
@@ -812,6 +826,8 @@ mod tests {
                 ServerMsg::error(ERROR_ENDED_BY_HOST, "m"),
                 "820983190101616d01",
             ),
+            (ServerMsg::AppTitle { title: "x".into() }, "8211816178"),
+            (ServerMsg::AppClosed, "821280"),
         ];
         for (msg, bytes) in server {
             assert_eq!(hex(&minicbor::to_vec(&msg).unwrap()), bytes, "{msg:?}");

@@ -36,6 +36,8 @@ use crate::notify;
 
 pub struct Config {
     pub target: Target,
+    /// A command to run as the session's only app, on its private screen.
+    pub app: Option<String>,
     pub output: Option<String>,
     pub render_node: PathBuf,
     pub low_bandwidth: bool,
@@ -126,6 +128,18 @@ where
     )
     .await?;
     tracing::info!(output = %output.name, output.width, output.height, headless = output.is_headless(), "session output ready");
+    let (app, mut app_polls) = match &cfg.app {
+        Some(command) => {
+            let (app, polls) = report_setup(
+                &mut writer,
+                shutdown.as_mut(),
+                crate::app::App::launch(&instance, &output.name, command),
+            )
+            .await?;
+            (Some(app), Some(polls))
+        }
+        None => (None, None),
+    };
 
     let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
     let codec = Codec::H264;
@@ -253,6 +267,7 @@ where
         writer,
         video,
         instance,
+        app,
         output: ServedOutput {
             output,
             capturer: Some(capturer),
@@ -289,6 +304,11 @@ where
         cursor_shape_id: 0,
     };
 
+    let app_supported = session
+        .caps
+        .features
+        .iter()
+        .any(|feature| feature == gliff_proto::FEATURE_APP);
     loop {
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
@@ -331,6 +351,29 @@ where
                 ControlFlow::Continue(())
             }
             ev = cap_rx.recv() => session.on_capture(ev)?,
+            poll = next_app_poll(&mut app_polls) => {
+                match poll {
+                    Some(crate::app::Poll::Title(title)) if app_supported => {
+                        session.writer.send(ServerMsg::AppTitle { title }, Vec::new());
+                        ControlFlow::Continue(())
+                    }
+                    Some(crate::app::Poll::Closed) => {
+                        session.app = None;
+                        if app_supported {
+                            session.writer.send(ServerMsg::AppClosed, Vec::new());
+                            if !session.writer.drain(&mut write_reports, END_NOTICE_TIMEOUT).await {
+                                tracing::warn!("cannot tell the client that the app closed");
+                            }
+                        }
+                        ControlFlow::Break(())
+                    }
+                    Some(crate::app::Poll::Title(_)) => ControlFlow::Continue(()),
+                    None => {
+                        app_polls = None;
+                        ControlFlow::Continue(())
+                    }
+                }
+            }
             report = write_reports.recv() => {
                 let elapsed = report.context("writer task ended")??;
                 // A write that took longer than a frame interval means the
@@ -376,6 +419,16 @@ where
     // Dropping the session ends it in order; see `impl Drop for Session`.
     drop(session);
     Ok(())
+}
+
+/// The app's next title change or close; never, without an app.
+async fn next_app_poll(
+    polls: &mut Option<tokio::sync::mpsc::UnboundedReceiver<crate::app::Poll>>,
+) -> Option<crate::app::Poll> {
+    match polls {
+        Some(polls) => polls.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Read the client's Hello and check its protocol version.
@@ -490,6 +543,9 @@ struct Session {
     writer: Writer,
     video: VideoTier,
     instance: hypr_ipc::Instance,
+    /// Before `output`, so the app's windows close before its screen goes,
+    /// on every exit.
+    app: Option<crate::app::App>,
     output: ServedOutput<SessionOutput, Capturer, Input>,
     /// Encoded size. Equals the output size, except for a mirrored screen
     /// larger than the client's window, or any output larger than the
