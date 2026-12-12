@@ -26,3 +26,6 @@ hypr-ipc.workspace = true
 hypr-wl.workspace = true
 rustix.workspace = true
 dbus = "0.9"
+
+[dev-dependencies]
+serde_json.workspace = true

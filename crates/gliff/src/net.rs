@@ -114,6 +114,13 @@ pub enum Status {
     Incompatible(String),
     /// The host ended the session on purpose, so it is not reconnected.
     EndedByHost(String),
+    /// The remote's screens and the one shown; `selectable` is false when
+    /// the session cannot switch.
+    Outputs {
+        outputs: Vec<gliff_proto::OutputInfo>,
+        current: String,
+        selectable: bool,
+    },
     Closed,
 }
 
@@ -942,6 +949,17 @@ where
             ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } => {}
             ServerMsg::Error { code, message, .. } => return Err(server_error(code, message)),
             ServerMsg::HelloAck { .. } => {}
+            ServerMsg::Outputs {
+                outputs,
+                current,
+                selectable,
+            } => {
+                let _ = status.send(Status::Outputs {
+                    outputs,
+                    current,
+                    selectable,
+                });
+            }
             other => {
                 if let Ok(clip) = other.into_clipboard() {
                     let payload = match &clip {
