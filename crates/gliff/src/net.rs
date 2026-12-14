@@ -13,9 +13,9 @@ use anyhow::Context;
 use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
-    features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_LOCK_STATE,
-    PROTOCOL_VERSION,
+    features, is_incompatible, version_mismatch, AudioCodec, ChromaMode, ClientCaps, ClientMsg,
+    ClipboardFile, ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST,
+    FEATURE_AUDIO, FEATURE_LOCK_STATE, MAX_AUDIO_PACKET, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -76,6 +76,8 @@ pub enum Status {
         /// The server serves a dedicated headless output whose frames carry
         /// the compositor-drawn cursor.
         headless: bool,
+        /// Both ends negotiated desktop audio forwarding.
+        audio: bool,
     },
     Stats {
         fps: f32,
@@ -108,6 +110,9 @@ pub enum Status {
         id: u32,
         progress: Progress,
     },
+    /// Audio playback actually started on this connection (after `AudioConfig`
+    /// and local PipeWire playback init succeeded), so the UI shows the mute button.
+    AudioReady(bool),
     Error(String),
     /// The two ends speak different protocol versions, so retrying cannot
     /// help.
@@ -339,6 +344,10 @@ pub struct Worker {
     pub status: StdSender<Status>,
     pub input: UnboundedReceiver<ToWorker>,
     pub keymap: Keymap,
+    /// Whether the client wants desktop audio (`false` with `--no-audio`).
+    pub audio_enabled: bool,
+    /// Human-readable stream name shown in the local PipeWire mixer.
+    pub audio_label: String,
 }
 
 impl Worker {
@@ -370,6 +379,8 @@ impl Worker {
                         self.status,
                         self.input,
                         self.keymap,
+                        self.audio_enabled,
+                        self.audio_label,
                     )
                     .await
                 }
@@ -383,6 +394,8 @@ impl Worker {
                         self.status,
                         self.input,
                         self.keymap,
+                        self.audio_enabled,
+                        self.audio_label,
                     )
                     .await
                 }
@@ -470,6 +483,7 @@ fn tier_label(pipeline: Option<VideoPipeline>, decoder: &VideoDecoder) -> String
     format!("{server}→{}", decoder.label())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session<R, W>(
     rd: R,
     wr: W,
@@ -478,6 +492,8 @@ async fn session<R, W>(
     status: StdSender<Status>,
     mut input: UnboundedReceiver<ToWorker>,
     mut keymap: Keymap,
+    audio_enabled: bool,
+    audio_label: String,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin + 'static,
@@ -487,6 +503,25 @@ where
     let mut writer = Framed::new(wr);
 
     let gpu = open_gpu(video);
+    let local_audio_cookie = if audio_enabled {
+        match tokio::task::spawn_blocking(gliff_audio::daemon_cookie)
+            .await
+            .ok()
+            .flatten()
+        {
+            Some(c) => Some(c),
+            None => {
+                tracing::warn!("PipeWire unavailable; audio disabled");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut client_features = features();
+    if local_audio_cookie.is_none() {
+        client_features.retain(|f| f != FEATURE_AUDIO);
+    }
     let caps = ClientCaps {
         codecs: vec![Codec::H264],
         max_width: MAX_STREAM.0,
@@ -498,7 +533,7 @@ where
         } else {
             vec![ChromaMode::Single420]
         },
-        features: features(),
+        features: client_features,
     };
     let _ = tokio::time::timeout(FIRST_KEYMAP_WAIT, keymap.wait_for(|k| !k.is_empty())).await;
     let first_keymap = keymap.borrow_and_update().clone();
@@ -520,6 +555,7 @@ where
     let mut got_ack = false;
     let mut headless = false;
     let mut server_locks = false;
+    let mut server_audio = false;
     let (mut cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
@@ -535,6 +571,8 @@ where
                 }
                 tracing::debug!(?features, "server features");
                 server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
+                server_audio =
+                    local_audio_cookie.is_some() && features.iter().any(|f| f == FEATURE_AUDIO);
                 headless = session.headless;
                 got_ack = true;
             }
@@ -571,6 +609,7 @@ where
         view_height: cfg.view.1,
         fps_cap: cfg.fps_cap,
         headless,
+        audio: server_audio,
     });
     let decode_on = match (&decoder, &gpu) {
         (VideoDecoder::Gpu(_), Some(g)) => g.name.as_str(),
@@ -618,6 +657,9 @@ where
     let (ui_gone_tx, mut ui_gone) = tokio::sync::oneshot::channel::<()>();
     // Display pixels per stream pixel the UI wants; the main loop applies it.
     let (zoom_tx, mut zoom_rx) = unbounded_channel::<u32>();
+    // Audio enable/mute changes from the UI, applied locally before forwarding
+    // to the server so muting/switching tabs silences playback immediately.
+    let (audio_ctrl_tx, mut audio_ctrl_rx) = unbounded_channel::<bool>();
     {
         let out_tx = out_tx.clone();
         let clipboard = clipboard.clone();
@@ -641,6 +683,16 @@ where
                         Some(ToWorker::Zoom(z)) => {
                             let _ = zoom_tx.send(z);
                             continue;
+                        }
+                        Some(ToWorker::AudioControl(enabled)) => {
+                            if !server_audio {
+                                continue;
+                            }
+                            let _ = audio_ctrl_tx.send(enabled);
+                            ClientMsg::AudioControl {
+                                enabled,
+                                daemon_cookie: local_audio_cookie,
+                            }
                         }
                         Some(other) => {
                             clipboard.on_ui(other);
@@ -682,12 +734,23 @@ where
     // Geometry of the picture the GPU decoder holds, for a redraw: a
     // geometry-only StreamConfig may have moved `view` on since.
     let mut last_gpu_geometry: Option<Geometry> = None;
+    let mut playback: Option<gliff_audio::Playback> = None;
+    let mut audio_active = false;
     loop {
         let read = tokio::select! {
             read = reader.read_msg::<ServerMsg>() => read,
             // Only the UI closing ends it here: the input task also drops its
             // sender when a write fails, which the writes arm reports.
             Ok(()) = &mut ui_gone, if !ui_gone.is_terminated() => return Ok(()),
+            Some(enabled) = audio_ctrl_rx.recv() => {
+                audio_active = enabled;
+                if !enabled {
+                    if let Some(p) = &playback {
+                        p.clear();
+                    }
+                }
+                continue;
+            }
             Some(z) = zoom_rx.recv() => {
                 if !zoom.want(z) {
                     continue;
@@ -923,7 +986,71 @@ where
                     view_height,
                     fps_cap,
                     headless,
+                    audio: server_audio,
                 });
+            }
+            ServerMsg::AudioConfig {
+                codec,
+                sample_rate,
+                channels,
+                frame_samples,
+            } => {
+                if codec != AudioCodec::Opus
+                    || sample_rate != gliff_audio::SAMPLE_RATE
+                    || channels != gliff_audio::CHANNELS
+                    || frame_samples != gliff_audio::FRAME_SAMPLES
+                {
+                    tracing::warn!(
+                        ?codec,
+                        sample_rate,
+                        channels,
+                        frame_samples,
+                        "unsupported audio config; ignoring"
+                    );
+                } else if let Some(p) = &playback {
+                    p.clear();
+                } else {
+                    let label = audio_label.clone();
+                    let started =
+                        tokio::task::spawn_blocking(move || gliff_audio::Playback::start(&label))
+                            .await;
+                    match started {
+                        Ok(Ok(p)) => {
+                            tracing::info!(label = %audio_label, "audio playback ready");
+                            playback = Some(p);
+                            let _ = status.send(Status::AudioReady(true));
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "audio playback unavailable");
+                        }
+                        Err(_) => {
+                            tracing::warn!("audio playback task cancelled");
+                        }
+                    }
+                }
+            }
+            ServerMsg::AudioFrame { seq, data_len, .. } => {
+                if data_len > MAX_AUDIO_PACKET {
+                    anyhow::bail!("audio frame of {data_len} bytes exceeds the limit");
+                }
+                let payload = if data_len > 0 {
+                    reader.read_payload(data_len).await?
+                } else {
+                    Bytes::new()
+                };
+                while let Ok(enabled) = audio_ctrl_rx.try_recv() {
+                    audio_active = enabled;
+                    if !enabled {
+                        if let Some(p) = &playback {
+                            p.clear();
+                        }
+                    }
+                }
+                if audio_active {
+                    if let Some(p) = &playback {
+                        p.push(seq, payload.to_vec());
+                    }
+                }
             }
             ServerMsg::CursorShape {
                 width,
@@ -1379,6 +1506,8 @@ mod session_tests {
                 status_tx,
                 input_rx,
                 keymap_rx,
+                false,
+                String::new(),
             ));
             let server = server(FakeServer {
                 rd: Framed::new(srd),
@@ -1617,5 +1746,45 @@ mod session_tests {
         assert!(matches!(status(ERROR_VERSION), Status::Incompatible(m) if m == "m"));
         assert!(matches!(status(ERROR_ENDED_BY_HOST), Status::EndedByHost(m) if m == "m"));
         assert!(matches!(status(ERROR_SETUP), Status::Error(m) if m == "server error 256: m"));
+    }
+
+    #[test]
+    fn old_server_without_audio_feature_never_receives_audio_control() {
+        with_session(|mut server| async move {
+            server.handshake(config((640, 360), (640, 360))).await;
+            let statuses = server.statuses_until(connected).await;
+            assert!(matches!(
+                statuses.last(),
+                Some(Status::Connected { audio: false, .. })
+            ));
+            server.input.send(ToWorker::AudioControl(true)).unwrap();
+            server
+                .input
+                .send(ToWorker::Send(ClientMsg::Ping { t: 99 }))
+                .unwrap();
+            let first: ClientMsg = server.rd.read_msg().await.unwrap();
+            assert!(matches!(first, ClientMsg::Ping { t: 99 }), "got {first:?}");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn oversized_audio_frame_ends_the_session() {
+        let ended = with_session(|mut server| async move {
+            server.handshake(config((640, 360), (640, 360))).await;
+            server.statuses_until(connected).await;
+            server
+                .wr
+                .write_msg(&ServerMsg::AudioFrame {
+                    seq: 1,
+                    pts_us: 0,
+                    data_len: MAX_AUDIO_PACKET + 1,
+                })
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let e = ended.expect_err("an oversized audio packet is refused");
+        assert!(e.to_string().contains("exceeds the limit"), "{e}");
     }
 }

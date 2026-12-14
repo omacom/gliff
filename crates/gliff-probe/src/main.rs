@@ -171,6 +171,8 @@ enum Cmd {
         #[arg(long)]
         caps: Option<String>,
     },
+    /// Check PipeWire connectivity, default metadata, and Opus codec round-trip
+    Audio,
     /// Micro-benchmark the CPU colour/split reference the GPU shaders replace
     Bench {
         #[arg(long, default_value_t = 100)]
@@ -258,11 +260,18 @@ fn main() -> Result<()> {
         )?,
         Cmd::Clipboard { set, secs } => clipboard(&target, set, secs)?,
         Cmd::Keymap { secs, caps } => keymap(&target, secs, caps)?,
+        Cmd::Audio => audio_probe()?,
         Cmd::Bench { iters } => bench(iters)?,
         Cmd::All => {
             protocols(&target)?;
             outputs(&target)?;
             permissions(&target)?;
+            if let Err(e) = audio_probe() {
+                status(
+                    false,
+                    &format!("audio unavailable ({e:#}); sessions will run without sound"),
+                );
+            }
             let gpu_ok = match gpu_info(&node) {
                 Ok(()) => true,
                 Err(e) => {
@@ -942,6 +951,11 @@ fn stream_bench(
                         (bytes::Bytes::new(), bytes::Bytes::new())
                     }
                     ServerMsg::ClipboardData { data_len, .. } => {
+                        let Ok(d) = reader.read_payload(*data_len).await else { break };
+                        drop(d);
+                        (bytes::Bytes::new(), bytes::Bytes::new())
+                    }
+                    ServerMsg::AudioFrame { data_len, .. } if *data_len > 0 => {
                         let Ok(d) = reader.read_payload(*data_len).await else { break };
                         drop(d);
                         (bytes::Bytes::new(), bytes::Bytes::new())
@@ -1847,6 +1861,55 @@ fn pipeline(
     );
     if !ok {
         bail!("pipeline PSNR too low");
+    }
+    Ok(())
+}
+
+fn audio_probe() -> Result<()> {
+    let info = gliff_audio::probe().context("connect to PipeWire")?;
+    let routing = if info.has_default_metadata {
+        "virtual sink (remote speaker muting)"
+    } else {
+        "passive monitor fallback"
+    };
+    status(
+        true,
+        &format!("PipeWire reachable (cookie {}, {routing})", info.cookie),
+    );
+
+    let mut enc = gliff_audio::opus::OpusEncoder::new().context("create Opus encoder")?;
+    let mut dec = gliff_audio::opus::OpusDecoder::new().context("create Opus decoder")?;
+    let samples = gliff_audio::FRAME_SAMPLES as usize * gliff_audio::CHANNELS as usize;
+    let mut pcm = vec![0.0f32; samples];
+    let mut out = vec![0.0f32; samples];
+    let mut pkt = [0u8; 4096];
+    let step = 2.0 * std::f32::consts::PI * 440.0 / gliff_audio::SAMPLE_RATE as f32;
+    let mut phase = 0.0f32;
+    let mut last_bytes = 0usize;
+    let mut last_energy = 0.0f32;
+    for _ in 0..5 {
+        for chunk in pcm.chunks_exact_mut(gliff_audio::CHANNELS as usize) {
+            let s = 0.5 * phase.sin();
+            chunk[0] = s;
+            chunk[1] = s;
+            phase = (phase + step) % (2.0 * std::f32::consts::PI);
+        }
+        last_bytes = enc.encode(&pcm, &mut pkt).context("encode Opus frame")?;
+        let n = dec
+            .decode(&pkt[..last_bytes], &mut out)
+            .context("decode Opus frame")?;
+        if n != gliff_audio::FRAME_SAMPLES as usize {
+            bail!("unexpected decoded audio frame count: {n}");
+        }
+        last_energy = out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32;
+    }
+    let ok = last_energy > 0.05;
+    status(
+        ok,
+        &format!("Opus 48 kHz stereo round-trip ({last_bytes} B / 10 ms frame)"),
+    );
+    if !ok {
+        bail!("decoded audio energy too low ({last_energy})");
     }
     Ok(())
 }

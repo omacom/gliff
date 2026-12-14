@@ -19,6 +19,7 @@ both ends, and falls back to the CPU on machines where it cannot.
   exists only for your session and follows the size of your window.
 - Your keyboard layout, not the remote's: keys map the same on both ends.
 - A shared clipboard in both directions: text, images, and copied files.
+- Desktop sound from the remote machine, muting its speakers while connected.
 - Quality that adapts to the link, giving up frame rate before sharpness.
 - Reconnection when the link drops.
 - A window that follows your Omarchy theme.
@@ -120,6 +121,16 @@ Local selections marked `x-kde-passwordManagerHint` are not shared.
 Changing the clipboard cancels unfinished pastes from this machine to the
 remote host. Wait for a file paste to finish before copying something else. Switching
 tabs also cancels unfinished pastes to the tab you leave.
+
+**Audio.** Desktop sound from the remote machine plays locally through PipeWire
+(encoded as low-delay 48 kHz stereo Opus over the same ssh connection). On
+WirePlumber systems the server routes remote audio through a temporary virtual
+sink (`Gliff Remote Audio`) so the remote machine's speakers stay quiet while
+you are connected, and restores its speakers automatically when you disconnect;
+if virtual-sink routing is unavailable, it falls back to passively monitoring
+the remote default sink. Only the tab you are looking at plays audio, silence
+sends nothing, and the speaker button in the header mutes it (`gliff --no-audio`
+disables audio for the window).
 
 **Slow links.** gliff measures the link and lowers the frame rate, then the
 colour detail, then the resolution, and raises them again when there is

@@ -41,6 +41,9 @@ pub enum ToWorker {
     /// Display pixels per stream pixel the decoder should write, so the
     /// picture is drawn 1:1 at an integer scale (see `paintable::layout`).
     Zoom(u32),
+    /// Enable or pause desktop audio playback and remote capture for this
+    /// session. Sent on tab focus, mute toggle, and disconnect.
+    AudioControl(bool),
     /// The local clipboard changed: refuse requests against the current
     /// offer and stop serving it. A `LocalOffer` may follow.
     RevokeLocal,
@@ -205,7 +208,7 @@ impl Bridge {
     /// A clipboard command from the UI; `Send` is handled by the caller.
     pub fn on_ui(&self, cmd: ToWorker) {
         match cmd {
-            ToWorker::Send(_) | ToWorker::Zoom(_) => {}
+            ToWorker::Send(_) | ToWorker::Zoom(_) | ToWorker::AudioControl(_) => {}
             ToWorker::SawServerOffer(serial) => self.seen_server.set(serial),
             ToWorker::RevokeLocal => {
                 self.local_serial.set(None);

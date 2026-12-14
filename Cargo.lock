@@ -694,6 +694,7 @@ dependencies = [
  "bytes",
  "clap",
  "drm-fourcc",
+ "gliff-audio",
  "gliff-proto",
  "gliff-sw",
  "gliff-transport",
@@ -712,6 +713,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gliff-audio"
+version = "0.5.1"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "gliff-probe"
 version = "0.5.1"
 dependencies = [
@@ -719,6 +730,7 @@ dependencies = [
  "bytes",
  "clap",
  "drm-fourcc",
+ "gliff-audio",
  "gliff-proto",
  "gliff-sw",
  "gliff-transport",
@@ -754,6 +766,7 @@ dependencies = [
  "clap",
  "dbus",
  "drm-fourcc",
+ "gliff-audio",
  "gliff-proto",
  "gliff-sw",
  "gliff-transport",

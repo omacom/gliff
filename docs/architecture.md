@@ -56,6 +56,7 @@ video, cursor and pongs flow server→client.
 | `gliff-va` | libva display, H.264 encode/decode contexts on driver-owned surfaces, dmabuf export, the H.264 header parser and writer | yes, libva calls through committed bindgen output |
 | `gliff-vk` | Vulkan device, dmabuf import/export, split/recombine compute, the pipeline that hands surfaces to `gliff-va` | yes, Vulkan API calls |
 | `gliff-sw` | CPU fallback with OpenH264 encode/decode, fused BGRA<->I420 conversion | the encoder trace level through the raw API, and the AVX2 row kernels (pointer loads and stores) |
+| `gliff-audio` | PipeWire capture (virtual `Audio/Sink` with passive-monitor fallback) and playback, low-delay Opus codec, silence gate, jitter buffer | yes, thin C shim over `libpipewire-0.3` and `extern "C"` over `libopus` |
 | `gliff-server` | ties capture+input+encoder to the protocol; `--stdio`/`--listen` | none |
 | `gliff` | GTK4/libadwaita UI, decode worker | one block: hands GTK a dmabuf fd |
 | `gliff-probe` | environment checks and the headless test client | none |
@@ -275,6 +276,32 @@ Every crate with `unsafe` documents the safety requirements at each block.
   already on screen, so a prompt one raises nothing. An `Abort` after data
   still fails, since the paste is truncated.
 
+- **Audio.** Stereo 48 kHz desktop sound travels as 10 ms low-delay Opus frames
+  (`OPUS_APPLICATION_RESTRICTED_LOWDELAY`, 96 kbit/s VBR, stepping down to
+  48 kbit/s when the link's video target drops below 1 Mbit/s), aligned to a
+  requested `480/48000` PipeWire quantum on both ends for tight lip-sync without
+  delaying video, and gated behind the `"audio"` handshake feature so older
+  peers ignore it cleanly. Capture and playback each run on dedicated
+  PipeWire/Opus OS threads, never touching the video `LocalSet` or GTK main
+  thread (PipeWire setup runs on Tokio's blocking pool). On the server,
+  `gliff-audio` creates a client-owned virtual `Audio/Sink` (`Gliff Remote
+  Audio`) and sets only the transient `default.audio.sink` metadata key — never
+  `default.configured.audio.sink` — so WirePlumber migrates streams off the
+  remote speakers without touching persisted state and restores the host's
+  speakers automatically on exit or `SIGKILL`; if virtual-sink routing fails, it
+  falls back to passive sink-monitor capture (`stream.capture.sink=true`,
+  `node.passive=true`). A 500 ms silence gate emits a single 0-byte `AudioFrame`
+  marker and stops sending while quiet. In `Writer`, audio packets are bounded
+  to four frames (40 ms), pop ahead of queued video and clipboard chunks (behind
+  terminal `Error` notices), and stay excluded from video congestion accounting.
+  On the client, only the shown tab enables audio; a pure-Rust adaptive jitter
+  buffer (20 ms target, stepping up to 40 ms on underrun and relaxing back on
+  clean playback, 80 ms drop ceiling with 5 ms crossfade, Opus PLC for up to
+  three lost frames, 5 ms fade ramps, ±0.2% `SPA_PROP_rate` drift tracking)
+  feeds a PipeWire playback stream that suspends when silent. Exchanging
+  PipeWire's `core.cookie` in `AudioControl` prevents a feedback loop when
+  client and server share a daemon on localhost.
+
 ## Measurements
 
 On an AMD Radeon RX 7600 (RADV for compute, radeonsi for the codec, Mesa
@@ -375,12 +402,14 @@ items surfaced by code review.
 ## Dependencies and binaries
 
 The binaries are dynamically linked: `gliff-server`/`gliff-probe` need
-libvulkan, libva, libva-drm, libgbm, libdrm, libwayland-client, libxkbcommon
-and libc; the Vulkan loader `dlopen`s the GPU's ICD and libva the GPU's VA
-driver; `gliff` additionally pulls the full GTK4 runtime. A normal Hyprland
-desktop already has all of these (they are the `pkgbuild/PKGBUILD` `depends`). The Rust
-side is `ash` (thin generated bindings, no C build step) and committed
-bindgen output for libva (`crates/gliff-va/bindings/gen.sh` regenerates it)
+libvulkan, libva, libva-drm, libgbm, libdrm, libwayland-client, libxkbcommon,
+libpipewire-0.3, libopus and libc; the Vulkan loader `dlopen`s the GPU's ICD
+and libva the GPU's VA driver; `gliff` additionally pulls the full GTK4 runtime.
+A normal Hyprland desktop already has all of these (they are the
+`pkgbuild/PKGBUILD` `depends`). The Rust side is `ash` (thin generated bindings,
+no C build step), committed bindgen output for libva
+(`crates/gliff-va/bindings/gen.sh` regenerates it), and a small C shim in
+`gliff-audio` (`src/pw.c`) so neither `clang` nor `bindgen` is needed to build,
 plus the Wayland, GTK and async crates. The compute shaders are committed as
 SPIR-V, so no shader compiler is needed to build; rerun
 `crates/gliff-vk/shaders/build.sh` (needs `glslc`) after editing a shader.

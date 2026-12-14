@@ -77,6 +77,9 @@ struct Cli {
     /// GLIFF_CAPTURE environment variable.
     #[arg(long, value_parser = ["auto", "dmabuf", "shm"])]
     capture: Option<String>,
+    /// Disable desktop audio forwarding for this server.
+    #[arg(long)]
+    no_audio: bool,
 }
 
 fn main() -> Result<()> {
@@ -109,6 +112,7 @@ fn main() -> Result<()> {
         video: gliff_sw::VideoMode::resolve(cli.video.as_deref()),
         full_chroma: cli.full_chroma,
         capture: hypr_capture::CaptureMode::resolve(cli.capture.as_deref()),
+        no_audio: cli.no_audio,
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()

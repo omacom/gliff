@@ -16,10 +16,12 @@ depends=(
   'hicolor-icon-theme'
   'libadwaita>=1.5'
   'libdrm'
+  'libpipewire'
   'libva>=2.20'
   'libxkbcommon'
   'mesa'
   'openssh'
+  'opus'
   'vulkan-icd-loader'
   'wayland'
 )

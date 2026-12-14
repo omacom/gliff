@@ -54,6 +54,9 @@ struct Cli {
     /// Disable clipboard sharing in both directions for every tab.
     #[arg(long)]
     no_clipboard: bool,
+    /// Disable desktop audio forwarding for every tab.
+    #[arg(long)]
+    no_audio: bool,
     /// Dev: connect directly to a `gliff-server --listen` address. Repeat it
     /// to open a tab for each.
     #[arg(long)]
@@ -94,6 +97,7 @@ struct App {
     video: gtk::Widget,
     /// What the picture shows: the latest frame fitted to the window.
     frame: paintable::FramePaintable,
+    mute_btn: gtk::ToggleButton,
     stats: gtk::Label,
     /// Centred over the picture while the shown session is not streaming:
     /// connecting, reconnecting, an error, or no session at all.
@@ -175,6 +179,14 @@ struct Session {
     /// The server streams a dedicated headless output: its frames carry the
     /// compositor-drawn cursor, so the local pointer is hidden over the video.
     headless: Cell<bool>,
+    /// Both ends negotiated desktop audio forwarding for this connection.
+    audio: Cell<bool>,
+    /// Server started audio capture and local PipeWire playback is ready;
+    /// controls whether the header mute button is shown.
+    audio_ready: Cell<bool>,
+    /// Last `AudioControl` state sent to this connection's worker, so a
+    /// background tab never claims audio until shown and resizes do not repeat it.
+    audio_sent: Cell<Option<bool>>,
     /// Size of the stream the server is sending, from the last decoded frame.
     stream_size: Cell<(u32, u32)>,
     /// The full-quality fit size the stream is drawn into; equals the stream
@@ -219,6 +231,9 @@ impl Session {
             remembered: Cell::new(false),
             connected: Cell::new(false),
             headless: Cell::new(false),
+            audio: Cell::new(false),
+            audio_ready: Cell::new(false),
+            audio_sent: Cell::new(None),
             stream_size: Cell::new((0, 0)),
             stream_view: Cell::new((0, 0)),
             server_view: Cell::new((0, 0)),
@@ -336,6 +351,11 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .icon_name("utilities-system-monitor-symbolic")
         .tooltip_text("Show stats")
         .build();
+    let mute_btn = gtk::ToggleButton::builder()
+        .icon_name("audio-volume-high-symbolic")
+        .tooltip_text("Mute audio")
+        .visible(false)
+        .build();
     let tabs = gtk::Box::builder().spacing(6).build();
     let tabs_scroller = gtk::ScrolledWindow::builder()
         .child(&tabs)
@@ -348,6 +368,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     header.pack_start(&add_revealer);
     header.pack_end(&fullscreen_btn);
     header.pack_end(&stats_btn);
+    header.pack_end(&mute_btn);
 
     let stats = gtk::Label::builder()
         .halign(gtk::Align::Start)
@@ -418,6 +439,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         window: window.clone(),
         video: video.clone(),
         frame,
+        mute_btn: mute_btn.clone(),
         stats: stats.clone(),
         status: status.clone(),
         hint,
@@ -451,6 +473,12 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
     refresh_tabs(&ui);
+
+    // Audio mute toggle.
+    {
+        let ui = ui.clone();
+        mute_btn.connect_toggled(move |_| sync_audio(&ui));
+    }
 
     // Fullscreen toggle.
     {
@@ -1009,6 +1037,7 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     request_zoom(ui);
     refresh_tabs(ui);
     sync_capture(ui);
+    sync_audio(ui);
 }
 
 /// Show no session: a black screen, as on a fresh window.
@@ -1023,6 +1052,7 @@ fn show_nothing(ui: &Rc<App>) {
     ui.video.set_cursor(None);
     refresh_tabs(ui);
     sync_capture(ui);
+    sync_audio(ui);
 }
 
 /// End a machine's session. When it was the one shown, the window moves to
@@ -1123,12 +1153,87 @@ fn set_stats(ui: &App, s: &Rc<Session>, text: &str) {
     }
 }
 
+/// Route audio strictly to the shown tab (unless muted): background tabs never
+/// claim a remote machine's audio until viewed, and switching tabs pauses the
+/// previous tab's stream immediately.
+fn sync_audio_sessions(
+    sessions: &[Rc<Session>],
+    shown: Option<&Rc<Session>>,
+    muted: bool,
+    no_audio: bool,
+) {
+    if no_audio {
+        return;
+    }
+    for s in sessions {
+        if !s.connected.get() || !s.audio.get() {
+            continue;
+        }
+        let is_shown = shown.is_some_and(|a| Rc::ptr_eq(a, s));
+        let want = is_shown && !muted;
+        // Never send `AudioControl(false)` to a tab that was never enabled: a
+        // reopened background tab should not even touch the remote's audio.
+        let prev = s.audio_sent.get();
+        if (want && prev != Some(true)) || (!want && prev == Some(true)) {
+            if let Some(tx) = s.input_tx.borrow().as_ref() {
+                let _ = tx.send(clipboard::ToWorker::AudioControl(want));
+                s.audio_sent.set(Some(want));
+            }
+        }
+    }
+}
+
+/// Whether the header mute/unmute button should be visible. Kept visible while
+/// muted on any audio-capable connected tab (even before `audio_ready`, such as
+/// after reconnecting while muted) so the user can always unmute.
+fn show_mute_button(
+    no_audio: bool,
+    connected: bool,
+    audio_capable: bool,
+    audio_ready: bool,
+    muted: bool,
+) -> bool {
+    !no_audio && connected && (audio_ready || (muted && audio_capable))
+}
+
+fn sync_audio(ui: &App) {
+    let muted = ui.mute_btn.is_active();
+    ui.mute_btn.set_icon_name(if muted {
+        "audio-volume-muted-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    });
+    ui.mute_btn
+        .set_tooltip_text(Some(if muted { "Unmute audio" } else { "Mute audio" }));
+    let shown = active(ui);
+    let show_btn = shown.as_ref().is_some_and(|s| {
+        show_mute_button(
+            ui.cli.no_audio,
+            s.connected.get(),
+            s.audio.get(),
+            s.audio_ready.get(),
+            muted,
+        )
+    });
+    ui.mute_btn.set_visible(show_btn);
+    sync_audio_sessions(
+        &ui.sessions.borrow(),
+        shown.as_ref(),
+        muted,
+        ui.cli.no_audio,
+    );
+}
+
 /// Go back to a black screen with no stream geometry.
 fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
+    s.audio.set(false);
+    s.audio_ready.set(false);
+    s.audio_sent.set(None);
     if s.connected.replace(false) {
         refresh_tabs(ui);
         sync_capture(ui);
     }
+    sync_audio(ui);
     s.last_frame.borrow_mut().take();
     s.stream_size.set((0, 0));
     s.stream_view.set((0, 0));
@@ -1150,6 +1255,9 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let (input_tx, input_rx) = unbounded_channel::<clipboard::ToWorker>();
     // Replacing the sender closes the old worker's input, which ends it.
     *s.input_tx.borrow_mut() = Some(input_tx);
+    s.audio.set(false);
+    s.audio_ready.set(false);
+    s.audio_sent.set(None);
     s.zoom.set(1);
     s.reset_resize();
     let generation = s.generation.get() + 1;
@@ -1167,6 +1275,8 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let endpoint = s.endpoint.clone();
     let video = gliff_sw::VideoMode::resolve(ui.cli.video.as_deref());
     let keymap = ui.keymap.clone();
+    let audio_enabled = !ui.cli.no_audio;
+    let audio_label = format!("Gliff — {}", s.name);
     std::thread::Builder::new()
         .name("gliff-net".into())
         .spawn(move || {
@@ -1177,6 +1287,8 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
                 status: status_tx,
                 input: input_rx,
                 keymap,
+                audio_enabled,
+                audio_label,
             }
             .run();
         })
@@ -1360,10 +1472,12 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     view_height,
                     fps_cap,
                     headless,
+                    audio,
                 } => {
                     s.server_view.set((view_width, view_height));
                     s.fps_cap.set(fps_cap);
                     s.headless.set(headless);
+                    s.audio.set(audio);
                     s.resize_requested.set((0, 0));
                     s.last_error.borrow_mut().take();
                     s.retries.set(0);
@@ -1373,6 +1487,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                         send_locks(&ui, &s);
                         sync_capture(&ui);
                     }
+                    sync_audio(&ui);
                     set_status(&ui, &s, "");
                     // Visible before the first per-second stats arrive.
                     set_stats(&ui, &s, &video);
@@ -1468,6 +1583,10 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                             let _ = tx.send(clipboard::ToWorker::CancelTransfer(id));
                         }
                     });
+                }
+                Status::AudioReady(ready) => {
+                    s.audio_ready.set(ready);
+                    sync_audio(&ui);
                 }
                 Status::Error(e) => {
                     tracing::error!(machine = %s.name, error = %e, "connection failed");
@@ -2795,5 +2914,82 @@ mod trackpad_tests {
         let codes: Vec<u32> = (1..=11).map(super::evdev_button).collect();
         assert_eq!(&codes[..3], [0x110, 0x112, 0x111]);
         assert_eq!(&codes[7..], [0x113, 0x114, 0x115, 0x116]);
+    }
+}
+
+#[cfg(test)]
+mod audio_routing_tests {
+    use super::*;
+    use crate::clipboard::ToWorker;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    fn audio_session(name: &str) -> (Rc<Session>, UnboundedReceiver<ToWorker>) {
+        let s = Rc::new(Session::new(Endpoint::Tcp(name.into())));
+        let (tx, rx) = unbounded_channel();
+        *s.input_tx.borrow_mut() = Some(tx);
+        s.connected.set(true);
+        s.audio.set(true);
+        (s, rx)
+    }
+
+    fn drain_audio(rx: &mut UnboundedReceiver<ToWorker>) -> Vec<bool> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let ToWorker::AudioControl(en) = msg {
+                out.push(en);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn active_tab_owns_audio_and_background_tabs_stay_silent_until_shown() {
+        let (a, mut rxa) = audio_session("a");
+        let (b, mut rxb) = audio_session("b");
+        let sessions = vec![a.clone(), b.clone()];
+
+        // Initial connect with `a` shown: `a` enables audio; `b` receives nothing.
+        sync_audio_sessions(&sessions, Some(&a), false, false);
+        assert_eq!(drain_audio(&mut rxa), vec![true]);
+        assert_eq!(drain_audio(&mut rxb), Vec::<bool>::new());
+
+        // Repeated sync (e.g. after resize StreamConfig) is a no-op.
+        sync_audio_sessions(&sessions, Some(&a), false, false);
+        assert!(drain_audio(&mut rxa).is_empty());
+
+        // Switching to `b` pauses `a` and enables `b`.
+        sync_audio_sessions(&sessions, Some(&b), false, false);
+        assert_eq!(drain_audio(&mut rxa), vec![false]);
+        assert_eq!(drain_audio(&mut rxb), vec![true]);
+
+        // Muting pauses `b` without touching `a`; unmuting resumes `b`.
+        sync_audio_sessions(&sessions, Some(&b), true, false);
+        assert!(drain_audio(&mut rxa).is_empty());
+        assert_eq!(drain_audio(&mut rxb), vec![false]);
+
+        sync_audio_sessions(&sessions, Some(&b), false, false);
+        assert_eq!(drain_audio(&mut rxb), vec![true]);
+    }
+
+    #[test]
+    fn no_audio_flag_suppresses_all_audio_control() {
+        let (a, mut rxa) = audio_session("a");
+        sync_audio_sessions(std::slice::from_ref(&a), Some(&a), false, true);
+        assert!(drain_audio(&mut rxa).is_empty());
+    }
+
+    #[test]
+    fn mute_button_stays_visible_after_reconnect_while_muted() {
+        // Reconnected while muted: audio_ready is false until unmuted, so the
+        // button must remain visible on an audio-capable connection.
+        assert!(show_mute_button(false, true, true, false, true));
+        // Unmuted before audio_ready (e.g. localhost loopback guard): hidden.
+        assert!(!show_mute_button(false, true, true, false, false));
+        // Once playback is ready: visible.
+        assert!(show_mute_button(false, true, true, true, false));
+        // Disconnected or --no-audio or peer without audio: hidden.
+        assert!(!show_mute_button(false, false, true, true, true));
+        assert!(!show_mute_button(true, true, true, true, true));
+        assert!(!show_mute_button(false, true, false, false, true));
     }
 }

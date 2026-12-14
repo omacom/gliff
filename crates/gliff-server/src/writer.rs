@@ -13,6 +13,17 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
+/// Maximum queued audio frames (40 ms at 10 ms/frame). Older frames drop when
+/// the socket backs up so audio never accumulates lag or delays video.
+const MAX_QUEUED_AUDIO: usize = 4;
+
+/// Outcome of one completed socket write.
+#[derive(Debug, Clone, Copy)]
+pub struct WriteReport {
+    pub elapsed: Duration,
+    pub is_video: bool,
+}
+
 /// Messages waiting for the writer task. Bounded by coalescing: stale
 /// entries a newer one supersedes are dropped rather than queued behind it.
 #[derive(Default)]
@@ -58,6 +69,28 @@ impl Queue {
                     std::mem::discriminant(queued) != std::mem::discriminant(&msg)
                 });
             }
+            ServerMsg::AudioConfig { .. } => self.packets.retain(|(msg, _)| {
+                !matches!(
+                    msg,
+                    ServerMsg::AudioConfig { .. } | ServerMsg::AudioFrame { .. }
+                )
+            }),
+            ServerMsg::AudioFrame { .. } => {
+                let queued = self
+                    .packets
+                    .iter()
+                    .filter(|(m, _)| matches!(m, ServerMsg::AudioFrame { .. }))
+                    .count();
+                if queued >= MAX_QUEUED_AUDIO {
+                    if let Some(pos) = self
+                        .packets
+                        .iter()
+                        .position(|(m, _)| matches!(m, ServerMsg::AudioFrame { .. }))
+                    {
+                        self.packets.remove(pos);
+                    }
+                }
+            }
             // Clipboard transfers are ordered and reliable: never coalesce.
             // The transfer engine's ack window bounds how many can queue.
             ServerMsg::ClipboardOffer { .. }
@@ -69,6 +102,29 @@ impl Queue {
             _ => unreachable!("unsupported queued server message"),
         }
         self.packets.push_back((msg, payloads));
+    }
+
+    /// Pop the next packet to write. Terminal errors go first; then tiny audio
+    /// packets go ahead of queued video or clipboard chunks (keeping
+    /// `AudioConfig` before `AudioFrame`) so 256 KiB clipboard chunks cannot
+    /// stutter audio while bounded audio (at most ~500 B) cannot delay video.
+    fn pop_next(&mut self) -> Option<(ServerMsg, Vec<Vec<u8>>)> {
+        if let Some(pos) = self
+            .packets
+            .iter()
+            .position(|(m, _)| matches!(m, ServerMsg::Error { .. }))
+        {
+            return self.packets.remove(pos);
+        }
+        if let Some(pos) = self.packets.iter().position(|(m, _)| {
+            matches!(
+                m,
+                ServerMsg::AudioConfig { .. } | ServerMsg::AudioFrame { .. }
+            )
+        }) {
+            return self.packets.remove(pos);
+        }
+        self.packets.pop_front()
     }
 }
 
@@ -87,7 +143,7 @@ pub struct Writer {
 impl Writer {
     pub fn spawn<W: AsyncWrite + Unpin + 'static>(
         mut framed: Framed<W>,
-    ) -> (Self, mpsc::Receiver<Result<Duration>>) {
+    ) -> (Self, mpsc::Receiver<Result<WriteReport>>) {
         let queue = Rc::new(RefCell::new(Queue::default()));
         let notify = Rc::new(Notify::new());
         let writing = Rc::new(Cell::new(false));
@@ -98,11 +154,12 @@ impl Writer {
             let writing = writing.clone();
             tokio::task::spawn_local(async move {
                 loop {
-                    let packet = queue.borrow_mut().packets.pop_front();
+                    let packet = queue.borrow_mut().pop_next();
                     let Some((msg, payloads)) = packet else {
                         notify.notified().await;
                         continue;
                     };
+                    let is_video = matches!(msg, ServerMsg::VideoFrame { .. });
                     writing.set(true);
                     let parts: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
                     let begin = Instant::now();
@@ -113,7 +170,9 @@ impl Writer {
                         "output write completed"
                     );
                     let failed = result.is_err();
-                    let report = result.map(|_| elapsed).map_err(Into::into);
+                    let report = result
+                        .map(|_| WriteReport { elapsed, is_video })
+                        .map_err(Into::into);
                     let stop = report_tx.send(report).await.is_err() || failed;
                     writing.set(false);
                     if stop {
@@ -149,7 +208,7 @@ impl Writer {
     /// the task stalls once that channel is full.
     pub async fn drain(
         &self,
-        reports: &mut mpsc::Receiver<Result<Duration>>,
+        reports: &mut mpsc::Receiver<Result<WriteReport>>,
         timeout: Duration,
     ) -> bool {
         let written = async {
@@ -284,6 +343,91 @@ mod tests {
         assert!(matches!(
             queue.packets[0].0,
             ServerMsg::ClipboardData { id: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn audio_is_bounded_and_pops_ahead_of_video_and_clipboard() {
+        let mut queue = Queue::default();
+        let (msg, payloads) = video(1);
+        queue.push(msg, payloads);
+        queue.push(
+            ServerMsg::ClipboardData {
+                id: 0,
+                offset: 0,
+                data_len: 1,
+                done: false,
+            },
+            vec![vec![0]],
+        );
+        queue.push(
+            ServerMsg::AudioConfig {
+                codec: gliff_proto::AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+                frame_samples: 960,
+            },
+            Vec::new(),
+        );
+        for seq in 1..=6u32 {
+            queue.push(
+                ServerMsg::AudioFrame {
+                    seq,
+                    pts_us: seq as u64 * 10_000,
+                    data_len: 4,
+                },
+                vec![vec![seq as u8; 4]],
+            );
+        }
+        // Video + clipboard + 1 AudioConfig + 4 newest AudioFrames (3, 4, 5, 6).
+        assert_eq!(queue.packets.len(), 7);
+        assert!(!queue.video_ready());
+
+        assert!(matches!(
+            queue.pop_next().unwrap().0,
+            ServerMsg::AudioConfig { .. }
+        ));
+        for expected in 3..=6u32 {
+            assert!(matches!(
+                queue.pop_next().unwrap().0,
+                ServerMsg::AudioFrame { seq, .. } if seq == expected
+            ));
+        }
+        assert!(matches!(
+            queue.pop_next().unwrap().0,
+            ServerMsg::VideoFrame { frame_id: 1, .. }
+        ));
+        assert!(queue.video_ready());
+        assert!(matches!(
+            queue.pop_next().unwrap().0,
+            ServerMsg::ClipboardData { id: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn audio_config_coalesces_stale_audio_frames() {
+        let mut queue = Queue::default();
+        queue.push(
+            ServerMsg::AudioFrame {
+                seq: 1,
+                pts_us: 0,
+                data_len: 2,
+            },
+            vec![vec![1, 2]],
+        );
+        queue.push(
+            ServerMsg::AudioConfig {
+                codec: gliff_proto::AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+                frame_samples: 960,
+            },
+            Vec::new(),
+        );
+        assert_eq!(queue.packets.len(), 1);
+        assert!(matches!(
+            queue.pop_next().unwrap().0,
+            ServerMsg::AudioConfig { .. }
         ));
     }
 

@@ -34,10 +34,19 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE];
+pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_AUDIO];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
+
+/// The server streams desktop audio (`ServerMsg::AudioConfig`,
+/// `ServerMsg::AudioFrame`) and the client sends `ClientMsg::AudioControl`.
+pub const FEATURE_AUDIO: &str = "audio";
+
+/// Largest payload an `AudioFrame` may declare. A 20 ms Opus stereo frame at
+/// 96 kbit/s is ~240 bytes; 4 KiB leaves room for peak VBR frames while
+/// bounding reader allocations.
+pub const MAX_AUDIO_PACKET: u32 = 4096;
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -118,6 +127,13 @@ pub enum ChromaMode {
     /// Low-bandwidth fallback only.
     #[n(2)]
     Single420,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cbor(index_only)]
+pub enum AudioCodec {
+    #[n(0)]
+    Opus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -320,6 +336,18 @@ pub enum ClientMsg {
         #[n(1)]
         num: bool,
     },
+    /// Enable or pause desktop audio streaming for this session (sent on
+    /// first view, tab switch, and mute toggle). `daemon_cookie` is the
+    /// client's PipeWire core cookie so a server sharing the same daemon
+    /// suppresses audio before creating a virtual sink. Only sent when both
+    /// peers list [`FEATURE_AUDIO`].
+    #[n(18)]
+    AudioControl {
+        #[n(0)]
+        enabled: bool,
+        #[n(1)]
+        daemon_cookie: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
@@ -485,6 +513,32 @@ pub enum ServerMsg {
     Ping {
         #[n(0)]
         t: u64,
+    },
+    /// Describes the server's audio stream; sent when audio capture starts
+    /// or its parameters change. Only sent when both peers list
+    /// [`FEATURE_AUDIO`].
+    #[n(13)]
+    AudioConfig {
+        #[n(0)]
+        codec: AudioCodec,
+        #[n(1)]
+        sample_rate: u32,
+        #[n(2)]
+        channels: u8,
+        #[n(3)]
+        frame_samples: u16,
+    },
+    /// One coded audio packet; `data_len` bytes follow the header out-of-band.
+    /// `data_len == 0` marks end-of-activity (silence), so the client drains
+    /// cleanly instead of treating the gap as packet loss.
+    #[n(14)]
+    AudioFrame {
+        #[n(0)]
+        seq: u32,
+        #[n(1)]
+        pts_us: u64,
+        #[n(2)]
+        data_len: u32,
     },
 }
 
@@ -753,6 +807,13 @@ mod tests {
                 "820682182a1903e8",
             ),
             (ClientMsg::RequestKeyframe, "820780"),
+            (
+                ClientMsg::AudioControl {
+                    enabled: true,
+                    daemon_cookie: Some(42),
+                },
+                "821282f5182a",
+            ),
         ];
         for (msg, bytes) in client {
             assert_eq!(hex(&minicbor::to_vec(&msg).unwrap()), bytes, "{msg:?}");
@@ -811,6 +872,23 @@ mod tests {
             (
                 ServerMsg::error(ERROR_ENDED_BY_HOST, "m"),
                 "820983190101616d01",
+            ),
+            (
+                ServerMsg::AudioConfig {
+                    codec: AudioCodec::Opus,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    frame_samples: 960,
+                },
+                "820d840019bb80021903c0",
+            ),
+            (
+                ServerMsg::AudioFrame {
+                    seq: 7,
+                    pts_us: 20_000,
+                    data_len: 160,
+                },
+                "820e8307194e2018a0",
             ),
         ];
         for (msg, bytes) in server {

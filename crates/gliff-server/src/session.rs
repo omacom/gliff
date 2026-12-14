@@ -15,9 +15,10 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
-    features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
-    OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_ENDED_BY_HOST,
-    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, PROTOCOL_VERSION,
+    features, version_mismatch, AudioCodec, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec,
+    Greeting, OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline,
+    ERROR_ENDED_BY_HOST, ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION,
+    FEATURE_AUDIO, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
@@ -45,6 +46,8 @@ pub struct Config {
     pub full_chroma: bool,
     /// What the capture ring is made of; `Shm` implies the CPU tier.
     pub capture: CaptureMode,
+    /// Disable desktop audio forwarding.
+    pub no_audio: bool,
 }
 
 /// Events from the capture thread.
@@ -129,6 +132,26 @@ where
 
     let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
     let codec = Codec::H264;
+    let client_wants_audio = !cfg.no_audio && caps.features.iter().any(|f| f == FEATURE_AUDIO);
+    let audio_cookie = if client_wants_audio {
+        match tokio::task::spawn_blocking(gliff_audio::daemon_cookie)
+            .await
+            .ok()
+            .flatten()
+        {
+            Some(cookie) => Some(cookie),
+            None => {
+                tracing::warn!("PipeWire unavailable; audio disabled");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut server_features = features();
+    if audio_cookie.is_none() {
+        server_features.retain(|f| f != FEATURE_AUDIO);
+    }
     writer
         .write_msg(&ServerMsg::HelloAck {
             version: PROTOCOL_VERSION,
@@ -142,7 +165,7 @@ where
                 height: output.height,
                 scale_milli: (output.scale * 1000.0).round() as u32,
             }],
-            features: features(),
+            features: server_features,
         })
         .await?;
     let ladder = Ladder::new(START_LEVEL);
@@ -242,6 +265,9 @@ where
         compositor_clipboard,
     );
 
+    let (audio_tx, mut audio_rx) = mpsc::channel::<gliff_audio::AudioPacket>(8);
+    let (audio_start_tx, mut audio_start_rx) =
+        mpsc::unbounded_channel::<gliff_audio::Result<gliff_audio::Capture>>();
     let mut msg_rx = spawn_reader(reader);
     let (writer, mut write_reports) = Writer::spawn(writer);
 
@@ -287,6 +313,16 @@ where
         base_chroma: chroma,
         sent_fps_cap: start_fps,
         cursor_shape_id: 0,
+        audio: AudioSession {
+            daemon_cookie: audio_cookie,
+            capture: None,
+            starting: false,
+            want_streaming: false,
+            disabled: audio_cookie.is_none(),
+            tx: audio_tx,
+            start_tx: audio_start_tx,
+            bitrate_bps: gliff_audio::opus::DEFAULT_BITRATE_BPS,
+        },
     };
 
     loop {
@@ -309,6 +345,9 @@ where
             // A signal during setup waits here too, so it also ends in order.
             () = &mut shutdown => {
                 tracing::info!("session ended by signal");
+                // Release the virtual audio sink immediately so the host's
+                // speakers restore without waiting on the socket drain.
+                session.audio.capture.take();
                 session.writer.send(ended_by_host(), Vec::new());
                 if !session.writer.drain(&mut write_reports, END_NOTICE_TIMEOUT).await {
                     tracing::warn!("cannot tell the client that the host ended the session");
@@ -330,12 +369,39 @@ where
                 }
                 ControlFlow::Continue(())
             }
+            started = audio_start_rx.recv(), if session.audio.starting => {
+                session.audio.starting = false;
+                if let Some(res) = started {
+                    session.finish_audio_start(res);
+                }
+                ControlFlow::Continue(())
+            }
+            pkt = audio_rx.recv(), if session.audio.capture.is_some() => {
+                if let Some(pkt) = pkt {
+                    let data_len = pkt.data.len() as u32;
+                    let payloads = if pkt.data.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![pkt.data]
+                    };
+                    session.writer.send(
+                        ServerMsg::AudioFrame {
+                            seq: pkt.seq,
+                            pts_us: pkt.pts_us,
+                            data_len,
+                        },
+                        payloads,
+                    );
+                }
+                ControlFlow::Continue(())
+            }
             ev = cap_rx.recv() => session.on_capture(ev)?,
             report = write_reports.recv() => {
-                let elapsed = report.context("writer task ended")??;
-                // A write that took longer than a frame interval means the
-                // socket, not the byte cap, was the bottleneck.
-                if elapsed > session.frame_interval() {
+                let report = report.context("writer task ended")??;
+                // A video write that took longer than a frame interval means
+                // the socket, not the byte cap, was the bottleneck. Audio
+                // writes stay out of video rate control.
+                if report.is_video && report.elapsed > session.frame_interval() {
                     session.ctl.note_writer_blocked();
                 }
                 ControlFlow::Continue(())
@@ -486,6 +552,19 @@ where
     msg_rx
 }
 
+struct AudioSession {
+    daemon_cookie: Option<u32>,
+    capture: Option<gliff_audio::Capture>,
+    /// True while `Capture::start` is running on the blocking pool so PipeWire
+    /// setup never stalls the video/input `LocalSet`.
+    starting: bool,
+    want_streaming: bool,
+    disabled: bool,
+    tx: mpsc::Sender<gliff_audio::AudioPacket>,
+    start_tx: UnboundedSender<gliff_audio::Result<gliff_audio::Capture>>,
+    bitrate_bps: i32,
+}
+
 struct Session {
     writer: Writer,
     video: VideoTier,
@@ -549,6 +628,7 @@ struct Session {
     /// still reaches the client.
     sent_fps_cap: u32,
     cursor_shape_id: u32,
+    audio: AudioSession,
 }
 
 /// The session-wide fps ceiling; ladder levels cap below it.
@@ -687,6 +767,10 @@ impl Session {
                 tracing::debug!(caps, num, "client locks");
                 self.inject(InputCmd::SetLocks { caps, num })
             }
+            ClientMsg::AudioControl {
+                enabled,
+                daemon_cookie,
+            } => self.on_audio_control(enabled, daemon_cookie),
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))
@@ -696,6 +780,76 @@ impl Session {
     fn inject(&self, cmd: InputCmd) {
         if let Some(input) = &self.output.input {
             let _ = input.send(cmd);
+        }
+    }
+
+    fn on_audio_control(&mut self, enabled: bool, client_cookie: Option<u32>) {
+        if self.audio.disabled {
+            return;
+        }
+        self.audio.want_streaming = enabled;
+        if let Some(cap) = &self.audio.capture {
+            cap.set_streaming(enabled);
+            return;
+        }
+        if !enabled || self.audio.starting {
+            return;
+        }
+        if client_cookie.is_some() && client_cookie == self.audio.daemon_cookie {
+            tracing::info!(
+                "client and server share a PipeWire daemon; audio disabled to prevent feedback"
+            );
+            self.audio.disabled = true;
+            return;
+        }
+        let tx = self.audio.tx.clone();
+        let start_tx = self.audio.start_tx.clone();
+        self.audio.starting = true;
+        tokio::task::spawn_blocking(move || {
+            let res = gliff_audio::Capture::start(move |pkt| {
+                let _ = tx.try_send(pkt);
+            });
+            let _ = start_tx.send(res);
+        });
+    }
+
+    fn finish_audio_start(&mut self, started: gliff_audio::Result<gliff_audio::Capture>) {
+        match started {
+            Ok(cap) => {
+                match cap.mode() {
+                    gliff_audio::CaptureMode::VirtualSink => {
+                        tracing::info!(
+                            "audio capture started (virtual sink; remote speakers muted)"
+                        );
+                    }
+                    gliff_audio::CaptureMode::PassiveMonitor => {
+                        tracing::warn!(
+                            "virtual audio sink unavailable; fell back to passive sink monitor (remote speakers remain audible)"
+                        );
+                    }
+                }
+                if !self.audio.want_streaming {
+                    cap.set_streaming(false);
+                }
+                if self.ctl.target() < 1_000_000 {
+                    self.audio.bitrate_bps = gliff_audio::opus::LOW_BITRATE_BPS;
+                    cap.set_bitrate(self.audio.bitrate_bps);
+                }
+                self.audio.capture = Some(cap);
+                self.writer.send(
+                    ServerMsg::AudioConfig {
+                        codec: AudioCodec::Opus,
+                        sample_rate: gliff_audio::SAMPLE_RATE,
+                        channels: gliff_audio::CHANNELS,
+                        frame_samples: gliff_audio::FRAME_SAMPLES,
+                    },
+                    Vec::new(),
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "audio capture unavailable");
+                self.audio.disabled = true;
+            }
         }
     }
 
@@ -1151,6 +1305,20 @@ impl Session {
         self.settings.framerate = self.fps_cmd;
         self.settings.vbv_ms = vbv;
         self.encoder.set_rate(bitrate, self.fps_cmd, vbv);
+        if let Some(cap) = &self.audio.capture {
+            let target = self.ctl.target();
+            let want = if target < 1_000_000 {
+                gliff_audio::opus::LOW_BITRATE_BPS
+            } else if target > 1_500_000 {
+                gliff_audio::opus::DEFAULT_BITRATE_BPS
+            } else {
+                self.audio.bitrate_bps
+            };
+            if want != self.audio.bitrate_bps {
+                self.audio.bitrate_bps = want;
+                cap.set_bitrate(want);
+            }
+        }
     }
 
     /// Refit the stream for CPU encoding and notify the client before its
@@ -2368,6 +2536,7 @@ mod tests {
             video: VideoMode::Cpu,
             full_chroma: false,
             capture: CaptureMode::Auto,
+            no_audio: true,
         };
         let caps = ClientCaps {
             max_width: 1920,
