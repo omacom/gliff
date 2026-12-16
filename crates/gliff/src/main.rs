@@ -7,7 +7,9 @@
 
 mod clipboard;
 mod clipboard_ui;
+mod display;
 mod keymap;
+mod monitor;
 mod net;
 mod paintable;
 mod recent;
@@ -18,6 +20,7 @@ use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -58,9 +61,21 @@ struct Cli {
     /// to open a tab for each.
     #[arg(long)]
     connect: Vec<String>,
+    /// Show the gliff-server whose protocol arrives on stdin and leaves on
+    /// stdout. The machine running that server starts this over ssh to use
+    /// this screen as one of its own; the window closes when it stops.
+    #[arg(long, conflicts_with_all = ["host", "connect"])]
+    stdio: bool,
+    /// Open the window fullscreen.
+    #[arg(long)]
+    fullscreen: bool,
     /// Remote gliff-server path.
     #[arg(long, default_value = "gliff-server")]
     server_bin: String,
+    /// The other machine's gliff, for using its screen as one of this
+    /// machine's.
+    #[arg(long, default_value = "gliff")]
+    remote_gliff: String,
     /// Create a private headless output on the remote, sized and scaled to
     /// this window, instead of mirroring the remote's focused screen.
     #[arg(long, conflicts_with = "output")]
@@ -143,6 +158,8 @@ struct App {
     /// keyboard stays local until the pointer leaves, or the picture is
     /// clicked.
     released: Cell<bool>,
+    /// The header's screen buttons; set once the window is built.
+    monitor: RefCell<Option<Rc<monitor::Controller>>>,
     config_path: PathBuf,
     cli: Cli,
     keymap: keymap::Keymap,
@@ -236,10 +253,18 @@ impl Session {
 }
 
 fn main() -> glib::ExitCode {
+    let cli = Cli::parse();
+    // Before anything can print or start a thread: with --stdio, stdout
+    // carries the protocol, and ssh started us outside the desktop session.
+    if cli.stdio {
+        if let Err(e) = net::take_stdio().and_then(|()| find_desktop_session()) {
+            eprintln!("gliff: {e:#}");
+            return glib::ExitCode::FAILURE;
+        }
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    let cli = Cli::parse();
     // GTK uses the program name as the Wayland app ID.
     glib::set_prgname(Some(APP_NAME));
     let app = adw::Application::builder().build();
@@ -254,11 +279,48 @@ fn main() -> glib::ExitCode {
     app.connect_activate(move |app| build_ui(app, &cli));
     // GTK owns argv parsing; we already parsed with clap, so pass none.
     let empty: Vec<String> = vec![];
-    app.run_with_args(&empty)
+    let code = app.run_with_args(&empty);
+    if STDIO_FAILED.load(Ordering::Relaxed) {
+        return glib::ExitCode::FAILURE;
+    }
+    code
+}
+
+/// A --stdio stream ended on an error rather than by either side closing
+/// it: the process exits unsuccessfully, so the machine that started it
+/// can tell the user why.
+static STDIO_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// End a --stdio window on `error`, already logged. Its last stderr line
+/// is the reason the other machine shows.
+fn fail_stdio(ui: &App, error: &str) {
+    eprintln!("{error}");
+    STDIO_FAILED.store(true, Ordering::Relaxed);
+    ui.window.close();
+}
+
+/// A command run over ssh has no `WAYLAND_DISPLAY`: show the window on the
+/// user's running Hyprland session, the way gliff-server finds it.
+fn find_desktop_session() -> anyhow::Result<()> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return Ok(());
+    }
+    let runtime_dir = hypr_ipc::runtime_dir()?;
+    let instance = hypr_ipc::Instance::discover(None)?;
+    let display = instance.wayland_display()?;
+    // Single-threaded still: nothing else reads the environment yet.
+    std::env::set_var("XDG_RUNTIME_DIR", runtime_dir);
+    std::env::set_var("WAYLAND_DISPLAY", display);
+    std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", &instance.signature);
+    Ok(())
 }
 
 /// The endpoints named on the command line, if any.
 fn endpoints_from_cli(cli: &Cli) -> Vec<Endpoint> {
+    if cli.stdio {
+        let peer = stdio_peer(std::env::var("SSH_CONNECTION").ok().as_deref());
+        return vec![Endpoint::Stdio(peer)];
+    }
     if !cli.connect.is_empty() {
         return cli.connect.iter().cloned().map(Endpoint::Tcp).collect();
     }
@@ -279,11 +341,20 @@ fn ssh_endpoint(cli: &Cli, host: &str) -> Endpoint {
     Endpoint::Ssh(t)
 }
 
+/// The machine at the other end of a --stdio session: the client address
+/// in ssh's `SSH_CONNECTION`, when there is one.
+fn stdio_peer(ssh_connection: Option<&str>) -> String {
+    ssh_connection
+        .and_then(|c| c.split_whitespace().next())
+        .unwrap_or("stdio")
+        .to_owned()
+}
+
 /// The tab name for an endpoint.
 fn machine_name(endpoint: &Endpoint) -> &str {
     match endpoint {
         Endpoint::Ssh(t) => t.host.as_str(),
-        Endpoint::Tcp(addr) => addr.as_str(),
+        Endpoint::Tcp(addr) | Endpoint::Stdio(addr) => addr.as_str(),
     }
 }
 
@@ -348,6 +419,18 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     header.pack_start(&add_revealer);
     header.pack_end(&fullscreen_btn);
     header.pack_end(&stats_btn);
+    let monitor_btn = gtk::Button::builder()
+        .icon_name("video-display-symbolic")
+        .build();
+    let monitor_settings_btn = gtk::Button::builder()
+        .icon_name("emblem-system-symbolic")
+        .tooltip_text("Where the other machine's screen stands")
+        .build();
+    // A --stdio window is itself the other machine's screen.
+    if !cli.stdio {
+        header.pack_end(&monitor_btn);
+        header.pack_end(&monitor_settings_btn);
+    }
 
     let stats = gtk::Label::builder()
         .halign(gtk::Align::Start)
@@ -442,6 +525,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         view_scale: Cell::new(1.0),
         pressed_keys: RefCell::new(BTreeSet::new()),
         released: Cell::new(false),
+        monitor: RefCell::new(None),
         config_path: Config::default_path(),
         cli: cli.clone(),
         keymap: keymap::watch(),
@@ -450,6 +534,11 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     install_input_handlers(&ui, &video, &window, hotkey);
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
+    *ui.monitor.borrow_mut() = Some(monitor::Controller::install(
+        &ui,
+        &monitor_btn,
+        &monitor_settings_btn,
+    ));
     refresh_tabs(&ui);
 
     // Fullscreen toggle.
@@ -520,10 +609,18 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         *ui.local_clipboard.borrow_mut() = watch;
     }
 
+    if cli.fullscreen {
+        window.fullscreen();
+    }
     window.present();
     // Reconnect the machines that were connected when the window last
     // closed, then any named on the command line, which is shown first.
-    let config = Config::load(&ui.config_path);
+    // A --stdio window shows only the machine that started it.
+    let config = if cli.stdio {
+        Config::default()
+    } else {
+        Config::load(&ui.config_path)
+    };
     let from_cli = endpoints_from_cli(cli);
     for machine in &config.open {
         open_session(&ui, ssh_endpoint(cli, machine));
@@ -609,11 +706,13 @@ fn install_address_bar(ui: &Rc<App>, connect_btn: &gtk::Button) {
 }
 
 /// Show the address bar in place of the +, or fold it back. With no tabs
-/// the address bar is all there is, so it stays.
+/// the address bar is all there is, so it stays. A --stdio window has
+/// neither: it closes with its one stream, and would take any other
+/// machine opened in it along.
 fn show_address_bar(ui: &App, show: bool) {
-    let show = show || ui.tabs.first_child().is_none();
+    let show = !ui.cli.stdio && (show || ui.tabs.first_child().is_none());
     ui.add_revealer.set_reveal_child(show);
-    ui.add_btn.set_visible(!show);
+    ui.add_btn.set_visible(!show && !ui.cli.stdio);
     // A folded address bar must not keep the focus GTK gave it when the
     // window opened, or hovering the picture would never capture.
     if !show && address_bar_in_use(&ui.window, &ui.entry) {
@@ -625,7 +724,7 @@ fn show_address_bar(ui: &App, show: bool) {
 /// is already connected.
 fn connect_from_address_bar(ui: &Rc<App>) {
     let machine = ui.entry.text().trim().to_string();
-    if machine.is_empty() {
+    if machine.is_empty() || ui.cli.stdio {
         return;
     }
     ui.entry.set_text("");
@@ -784,12 +883,35 @@ fn find_session(ui: &App, name: &str) -> Option<Rc<Session>> {
 
 /// The tabs, in order: the remembered machines as arranged, then any session
 /// not remembered yet (a first connect still in progress, or a dev
-/// `--connect`).
+/// `--connect`), then a machine whose screen is in use or whose tab was kept
+/// selected for it.
 fn tab_names(ui: &App) -> Vec<String> {
-    let mut names = Config::load(&ui.config_path).machines;
-    for s in ui.sessions.borrow().iter() {
-        if !names.contains(&s.name) {
-            names.push(s.name.clone());
+    let saved = if ui.cli.stdio {
+        Vec::new()
+    } else {
+        Config::load(&ui.config_path).machines
+    };
+    let sessions = ui.sessions.borrow();
+    let monitor = ui.monitor.borrow();
+    let lending = monitor.as_ref().and_then(|m| m.running_name());
+    let chosen = monitor.as_ref().and_then(|m| m.chosen());
+    collect_tab_names(
+        saved,
+        sessions.iter().map(|s| s.name.as_str()),
+        lending.as_deref(),
+        chosen.as_deref(),
+    )
+}
+
+fn collect_tab_names<'a>(
+    mut names: Vec<String>,
+    sessions: impl IntoIterator<Item = &'a str>,
+    lending: Option<&'a str>,
+    chosen: Option<&'a str>,
+) -> Vec<String> {
+    for name in sessions.into_iter().chain(lending).chain(chosen) {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
         }
     }
     names
@@ -819,7 +941,8 @@ fn refresh_tabs(ui: &Rc<App>) {
 /// can be dragged into a new order.
 fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
     let session = find_session(ui, name);
-    let running = session.is_some();
+    let screen_in_use = ui.monitor.borrow().as_ref().is_some_and(|m| m.owns(name));
+    let running = session.is_some() || screen_in_use;
     // The name is a plain label and the whole tab takes the click, so no
     // part of a tab takes keyboard focus and grows a focus ring.
     let label = gtk::Label::builder()
@@ -860,7 +983,15 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
         .focusable(false)
         .build();
     let tab = gtk::Box::builder().css_classes(["machine-tab"]).build();
-    if session.as_ref().is_some_and(|s| is_active(ui, s)) {
+    let chosen = || {
+        active(ui).is_none()
+            && ui
+                .monitor
+                .borrow()
+                .as_ref()
+                .is_some_and(|m| m.chosen().as_deref() == Some(name))
+    };
+    if session.as_ref().is_some_and(|s| is_active(ui, s)) || chosen() {
         tab.add_css_class("active");
     }
     tab.append(&label);
@@ -908,7 +1039,11 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
         action.connect_clicked(move |_| {
             let (ui, name) = (ui.clone(), name.clone());
             glib::idle_add_local_once(move || {
-                if running {
+                if screen_in_use {
+                    if let Some(m) = ui.monitor.borrow().clone() {
+                        m.stop();
+                    }
+                } else if running {
                     stop_session(&ui, &name);
                 } else {
                     forget_machine(&ui, &name);
@@ -957,6 +1092,13 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
 /// Show a machine's tab: switch to its running session, retrying one whose
 /// reconnects gave up, or connect to it.
 fn select_tab(ui: &Rc<App>, name: &str) {
+    // A machine lending its screen is not also shown here unless asked
+    // for: connecting to it would show this screen inside itself.
+    let lending = ui.monitor.borrow().as_ref().is_some_and(|m| m.owns(name));
+    if lending && find_session(ui, name).is_none() {
+        show_lending(ui, name);
+        return;
+    }
     match find_session(ui, name) {
         Some(s) => {
             if s.gave_up.get() {
@@ -970,6 +1112,21 @@ fn select_tab(ui: &Rc<App>, name: &str) {
     }
 }
 
+/// Select `name`'s tab while its screen is in use here, without its
+/// session, which would show this screen inside itself.
+fn show_lending(ui: &Rc<App>, name: &str) {
+    // Its tab is the selected one, also after the screen stops.
+    if let Some(m) = ui.monitor.borrow().as_ref() {
+        m.choose(name);
+    }
+    show_nothing(ui);
+    stop_session(ui, name);
+    show_status(
+        ui,
+        &format!("{name}'s screen is in use as a screen of this computer."),
+    );
+}
+
 /// Connect to `endpoint` in a new session and show it.
 fn open_session(ui: &Rc<App>, endpoint: Endpoint) {
     let s = Rc::new(Session::new(endpoint));
@@ -980,6 +1137,9 @@ fn open_session(ui: &Rc<App>, endpoint: Endpoint) {
 
 /// Make `s` the session the window shows and sends input to.
 fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
+    if let Some(m) = ui.monitor.borrow().as_ref() {
+        m.unchoose();
+    }
     if !is_active(ui, s) {
         release_pressed_keys(ui);
         let previous = ui.active.replace(Some(s.clone()));
@@ -1031,6 +1191,11 @@ fn stop_session(ui: &Rc<App>, name: &str) {
     let Some(s) = find_session(ui, name) else {
         return;
     };
+    // A --stdio window exists for its one session.
+    if matches!(s.endpoint, Endpoint::Stdio(_)) {
+        ui.window.close();
+        return;
+    }
     let was_active = is_active(ui, &s);
     if was_active {
         release_pressed_keys(ui);
@@ -1069,6 +1234,9 @@ fn forget_machine(ui: &Rc<App>, name: &str) {
     let mut config = Config::load(&ui.config_path);
     config.forget(name);
     save_config(ui, &config);
+    if let Some(m) = ui.monitor.borrow().as_ref() {
+        m.forget(name);
+    }
     refresh_tabs(ui);
 }
 
@@ -1206,6 +1374,15 @@ fn remember_machine(ui: &Rc<App>, s: &Session) {
 /// The status keeps the error that ended the connection, if any, so it stays
 /// on screen while the reconnects run.
 fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Option<&str>) {
+    // Only the machine at the other end can start a --stdio session again;
+    // a window left open would keep its screen.
+    if matches!(s.endpoint, Endpoint::Stdio(_)) {
+        match error {
+            Some(error) => fail_stdio(&ui, error),
+            None => ui.window.close(),
+        }
+        return;
+    }
     let n = s.retries.get() + 1;
     s.retries.set(n);
     if let Some(error) = error {
@@ -1481,6 +1658,9 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     set_status(&ui, &s, &message);
                     show_disconnected(&ui, &s);
                     give_up(&ui, &s);
+                    if matches!(s.endpoint, Endpoint::Stdio(_)) {
+                        ui.window.close();
+                    }
                     return glib::ControlFlow::Break;
                 }
                 Status::EndedByHost(message) => {
@@ -1493,6 +1673,9 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     );
                     show_disconnected(&ui, &s);
                     give_up(&ui, &s);
+                    if matches!(s.endpoint, Endpoint::Stdio(_)) {
+                        fail_stdio(&ui, &message);
+                    }
                     return glib::ControlFlow::Break;
                 }
                 Status::Closed => {
@@ -2150,10 +2333,13 @@ fn install_fullscreen_bars(
             if fullscreen_btn.is_active() != full {
                 fullscreen_btn.set_active(full);
             }
-            if full {
+            // The notify can repeat a state, as when the window starts
+            // fullscreen: move the header only when it is not there yet.
+            let in_content = header.parent().as_ref() == Some(content.upcast_ref());
+            if full && in_content {
                 content.remove(&header);
                 top.set_child(Some(&header));
-            } else {
+            } else if !full && !in_content {
                 top.set_reveal_child(false);
                 top.set_child(None::<&gtk::Widget>);
                 content.prepend(&header);
@@ -2324,6 +2510,14 @@ fn device_scale(ui: &App) -> f64 {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_stdio_window_is_named_after_the_ssh_client() {
+        let connection = "192.168.1.31 51234 192.168.1.70 22";
+        assert_eq!(stdio_peer(Some(connection)), "192.168.1.31");
+        assert_eq!(stdio_peer(Some("")), "stdio");
+        assert_eq!(stdio_peer(None), "stdio");
+    }
 
     type Input = tokio::sync::mpsc::UnboundedReceiver<clipboard::ToWorker>;
 
@@ -2797,5 +2991,30 @@ mod trackpad_tests {
         let codes: Vec<u32> = (1..=11).map(super::evdev_button).collect();
         assert_eq!(&codes[..3], [0x110, 0x112, 0x111]);
         assert_eq!(&codes[7..], [0x113, 0x114, 0x115, 0x116]);
+    }
+
+    #[test]
+    fn tab_names_keep_unsaved_lending_and_chosen_machines() {
+        let saved = vec!["alice".to_string()];
+        // While lending an unsaved machine whose session was stopped:
+        assert_eq!(
+            super::collect_tab_names(saved.clone(), [], Some("bob"), Some("bob")),
+            vec!["alice", "bob"]
+        );
+        // Switching to another machine clears chosen, but the lending tab stays:
+        assert_eq!(
+            super::collect_tab_names(saved.clone(), ["alice"], Some("bob"), None),
+            vec!["alice", "bob"]
+        );
+        // After stopping while bob's tab was selected, chosen keeps it for Settings / Use again:
+        assert_eq!(
+            super::collect_tab_names(saved.clone(), [], None, Some("bob")),
+            vec!["alice", "bob"]
+        );
+        // Already-saved machines are not duplicated:
+        assert_eq!(
+            super::collect_tab_names(saved, ["alice"], Some("alice"), Some("alice")),
+            vec!["alice"]
+        );
     }
 }
