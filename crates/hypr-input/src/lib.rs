@@ -99,6 +99,12 @@ pub enum InputCmd {
         caps: bool,
         num: bool,
     },
+    /// Lock the keymap's layout `layout` and exactly the modifiers named in
+    /// `locked`, leaving held ones as they are.
+    SetKeyboardLocks {
+        layout: u32,
+        locked: Vec<String>,
+    },
     /// Extent of the output's logical space changed (resize).
     SetExtent {
         width: u32,
