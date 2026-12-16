@@ -363,6 +363,12 @@ impl LoopState for State {
                 self.pointer.axis_source(source);
                 self.pointer.frame();
             }
+            InputCmd::SetKeyboardLocks { layout, locked } => {
+                if let Some((dep, lat, lock, group)) = self.keys.set_keyboard_locks(layout, &locked)
+                {
+                    self.keyboard.modifiers(dep, lat, lock, group);
+                }
+            }
             InputCmd::SetKeymap(text) if self.keys.matches(&text) => {}
             InputCmd::SetKeymap(text) => match KeyState::compile(&text, self.disable_repeat) {
                 Ok(mut ks) => {
