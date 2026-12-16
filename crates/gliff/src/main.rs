@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use clap::Parser;
+use clipboard_ui::Access;
 use gliff_proto::{Axis, ClientMsg};
 use gliff_transport::SshTarget;
 use gliff_vk::DisplayFrame;
@@ -123,6 +124,10 @@ struct App {
     /// The address bar: Enter connects to the machine typed.
     entry: gtk::Entry,
     transfers: Rc<clipboard_ui::TransferBars>,
+    /// Shown while the clipboard holds a password that is kept from the
+    /// shown machine, so a paste that does nothing has an explanation, with
+    /// a button to send it anyway.
+    password_notice: gtk::Box,
     /// The last number given to a worker. Paste bars are keyed by it, so
     /// jobs of different connections never share a row.
     connections: Cell<u64>,
@@ -389,6 +394,27 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     picture.set_paintable(Some(&frame));
     let video: gtk::Widget = picture.clone().upcast();
 
+    let send_password_btn = gtk::Button::builder()
+        .label("Send password")
+        .focus_on_click(false)
+        .build();
+    let dismiss_password_btn = gtk::Button::builder()
+        .icon_name("window-close-symbolic")
+        .tooltip_text("Dismiss")
+        .focus_on_click(false)
+        .css_classes(["flat"])
+        .build();
+    let password_notice = gtk::Box::builder()
+        .spacing(8)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Start)
+        .visible(false)
+        .css_classes(["password-notice"])
+        .build();
+    password_notice.append(&gtk::Label::new(Some("Password not shared")));
+    password_notice.append(&send_password_btn);
+    password_notice.append(&dismiss_password_btn);
+
     let transfers = Rc::new(clipboard_ui::TransferBars::new());
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&video));
@@ -396,6 +422,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     overlay.add_overlay(transfers.widget());
     overlay.add_overlay(&status);
     overlay.add_overlay(&hint);
+    overlay.add_overlay(&password_notice);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&header);
@@ -434,6 +461,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         add_revealer,
         entry: entry.clone(),
         transfers,
+        password_notice,
         connections: Cell::new(0),
         sessions: RefCell::new(Vec::new()),
         active: RefCell::new(None),
@@ -450,6 +478,14 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     install_input_handlers(&ui, &video, &window, hotkey);
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
+    {
+        let ui = ui.clone();
+        send_password_btn.connect_clicked(move |_| send_password(&ui));
+    }
+    {
+        let notice = ui.password_notice.clone();
+        dismiss_password_btn.connect_clicked(move |_| notice.set_visible(false));
+    }
     refresh_tabs(&ui);
 
     // Fullscreen toggle.
@@ -470,6 +506,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         ".status-message { color: rgba(255,255,255,0.7); font-size: 1.15em; margin: 24px; }",
         ".hint { background: rgba(0,0,0,0.7); color: #fff; padding: 6px 14px; border-radius: 999px; margin-bottom: 24px; }",
         ".stats { background: rgba(0,0,0,0.6); color: #fff; padding: 6px; margin: 6px; border-radius: 6px; font-family: monospace; }",
+        ".password-notice { background: rgba(0,0,0,0.8); color: #fff; padding: 6px 6px 6px 14px; border-radius: 12px; margin: 12px; }",
         ".transfers { margin: 6px; }",
         ".transfer { background: rgba(0,0,0,0.7); color: #fff; padding: 6px 8px; border-radius: 6px; }",
         // A tab is one pill: the name and its stop/forget icon carry no
@@ -497,6 +534,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     {
         let running = Rc::downgrade(&ui);
         let shown = Rc::downgrade(&ui);
+        let notified = Rc::downgrade(&ui);
         let watch = clipboard_ui::watch_local(
             move || {
                 running
@@ -515,6 +553,11 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
                         )
                     })
                     .unwrap_or_default()
+            },
+            move |withheld| {
+                if let Some(ui) = notified.upgrade() {
+                    ui.password_notice.set_visible(withheld);
+                }
             },
         );
         *ui.local_clipboard.borrow_mut() = watch;
@@ -732,19 +775,37 @@ fn move_local_offer(
     }
 }
 
-/// Whether a server's request may read the local clipboard now. Its worker
+/// Share the password on the clipboard with the shown machine, until the
+/// next copy or tab switch.
+fn send_password(ui: &Rc<App>) {
+    let watch = ui.local_clipboard.borrow().clone();
+    if let (Some(watch), Some(s)) = (watch, active(ui)) {
+        watch.send_password();
+        show_hint(ui, &format!("Password ready to paste on {}", s.name));
+    }
+}
+
+/// What a server's request may read of the local clipboard now. Its worker
 /// may have accepted the request before a tab switch or a new copy, so the
 /// session must still be shown and its offer still the latest.
-fn may_read_local(
+fn local_access(
     active: Option<&Rc<Session>>,
     s: &Rc<Session>,
     no_clipboard: bool,
     generation: u64,
     watch: Option<&clipboard_ui::LocalSelection>,
-) -> bool {
-    !no_clipboard
-        && active.is_some_and(|a| Rc::ptr_eq(a, s))
-        && watch.is_some_and(|w| w.generation() == generation)
+) -> Access {
+    let shown = !no_clipboard && active.is_some_and(|a| Rc::ptr_eq(a, s));
+    match watch {
+        Some(w) if shown && w.generation() == generation => {
+            if w.password_allowed() {
+                Access::WithPassword
+            } else {
+                Access::Ordinary
+            }
+        }
+        _ => Access::Denied,
+    }
 }
 
 /// Serve a server's read of the local clipboard. `shown` gives the shown
@@ -764,7 +825,7 @@ fn serve_local_read(
     let s = s.clone();
     clipboard_ui::read_local(mime_type, reply, move || {
         let (active, watch) = shown();
-        may_read_local(
+        local_access(
             active.as_ref(),
             &s,
             no_clipboard,
@@ -1016,6 +1077,7 @@ fn show_nothing(ui: &Rc<App>) {
     release_pressed_keys(ui);
     let previous = ui.active.take();
     revoke_local_offer(previous.as_ref(), ui.cli.no_clipboard);
+    ui.password_notice.set_visible(false);
     ui.window.set_title(Some("Gliff"));
     show_status(ui, "Not connected");
     ui.stats.set_text("");
@@ -2389,6 +2451,7 @@ mod tests {
                 clipboard_ui::LocalSelection::new(
                     move || running_inputs(&running, no_clipboard),
                     move || local_offer_targets(&sessions, shown.borrow().as_ref(), no_clipboard),
+                    |_| {},
                 )
             };
             Self {
@@ -2441,7 +2504,11 @@ mod tests {
         }
 
         fn may_read(&self, s: &Rc<Session>, generation: u64) -> bool {
-            may_read_local(
+            self.access(s, generation) != Access::Denied
+        }
+
+        fn access(&self, s: &Rc<Session>, generation: u64) -> Access {
+            local_access(
                 self.shown.borrow().as_ref(),
                 s,
                 self.no_clipboard,
@@ -2583,6 +2650,32 @@ mod tests {
         // A read for the shown session's current offer is let through.
         let mut read = tabs.queue_read(&b, tabs.watch.generation());
         assert!(!run_read(&context, &mut read));
+    }
+
+    #[test]
+    fn sending_a_password_covers_one_copy_in_one_tab() {
+        let (a, _a_rx) = session_with_input();
+        let (b, _b_rx) = session_with_input();
+        let tabs = Tabs::new(vec![a.clone(), b.clone()], false);
+        tabs.show(&a);
+        let copied = tabs.copy("text/plain");
+        assert_eq!(tabs.access(&a, copied), Access::Ordinary);
+
+        tabs.watch.send_password();
+        let sent = tabs.watch.generation();
+        assert_eq!(tabs.access(&a, sent), Access::WithPassword);
+        assert_eq!(tabs.access(&b, sent), Access::Denied);
+
+        // The next copy may be another password.
+        let next = tabs.copy("text/plain");
+        assert_eq!(tabs.access(&a, next), Access::Ordinary);
+
+        // Neither the next tab nor this one again gets it unasked.
+        tabs.watch.send_password();
+        for s in [&b, &a] {
+            tabs.show(s);
+            assert_eq!(tabs.access(s, tabs.watch.generation()), Access::Ordinary);
+        }
     }
 
     #[test]
