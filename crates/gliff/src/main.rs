@@ -115,6 +115,9 @@ struct App {
     capturing: Cell<bool>,
     /// A tab per machine, to the left of the address bar.
     tabs: gtk::Box,
+    /// The tab being dragged, shown as an outline that moves to where the
+    /// drag would drop it.
+    dragged_tab: RefCell<Option<gtk::Widget>>,
     /// Expands into the address bar; hidden while the address bar shows.
     add_btn: gtk::Button,
     /// Holds the address bar, which shows only while adding a machine, or
@@ -339,6 +342,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     let tabs = gtk::Box::builder().spacing(6).build();
     let tabs_scroller = gtk::ScrolledWindow::builder()
         .child(&tabs)
+        .css_classes(["tab-strip"])
         // External scrolls without drawing a scrollbar: an overlay
         // scrollbar would sit on top of the tab pills.
         .hscrollbar_policy(gtk::PolicyType::External)
@@ -433,6 +437,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         video_focused: Cell::new(false),
         capturing: Cell::new(false),
         tabs,
+        dragged_tab: RefCell::new(None),
         add_btn,
         add_revealer,
         entry: entry.clone(),
@@ -453,6 +458,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     install_input_handlers(&ui, &video, &window, hotkey);
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
+    install_tab_drop(&ui);
     refresh_tabs(&ui);
 
     // Fullscreen toggle.
@@ -480,6 +486,11 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         ".machine-tab { border-radius: 8px; }",
         ".machine-tab:hover { background: alpha(currentColor, 0.07); }",
         ".machine-tab.active { background: alpha(currentColor, 0.14); }",
+        // The dragged tab leaves an outline of itself where it would drop.
+        ".machine-tab.dragging { background: none; box-shadow: inset 0 0 0 1.5px alpha(currentColor, 0.35); }",
+        ".machine-tab.dragging > * { opacity: 0; }",
+        // The outline shows where a tab lands; the strip needs no drop frame.
+        ".tab-strip:drop(active) { outline: none; box-shadow: none; }",
         ".machine-tab > .tab-label { padding: 5px 2px 5px 12px; font-weight: bold; }",
         ".machine-tab > button { background: none; border: none; outline: none; box-shadow: none; min-height: 0; }",
         ".machine-tab > button.tab-action { padding: 0; min-width: 22px; min-height: 22px; margin-right: 4px; color: alpha(currentColor, 0.55); -gtk-icon-size: 12px; }",
@@ -856,7 +867,10 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
         .valign(gtk::Align::Center)
         .focusable(false)
         .build();
-    let tab = gtk::Box::builder().css_classes(["machine-tab"]).build();
+    let tab = gtk::Box::builder()
+        .css_classes(["machine-tab"])
+        .name(name)
+        .build();
     if session.as_ref().is_some_and(|s| is_active(ui, s)) {
         tab.add_css_class("active");
     }
@@ -933,8 +947,25 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
         });
     }
     {
-        let clicking = clicking.clone();
-        drag.connect_drag_begin(move |_, _| clicking.set(false));
+        let (ui, clicking) = (ui.clone(), clicking.clone());
+        drag.connect_drag_begin(move |source, _| {
+            clicking.set(false);
+            if let Some(tab) = source.widget() {
+                tab.add_css_class("dragging");
+                ui.dragged_tab.replace(Some(tab));
+            }
+        });
+    }
+    // Dropped or not, the tabs are rebuilt from the config, which a drop
+    // has just reordered and a cancelled drag left as it was.
+    {
+        let ui = ui.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            if ui.dragged_tab.take().is_some() {
+                let ui = ui.clone();
+                glib::idle_add_local_once(move || refresh_tabs(&ui));
+            }
+        });
     }
     {
         let clicking = clicking.clone();
@@ -953,8 +984,11 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
     {
         let name = name.to_string();
         drag.connect_prepare(move |source, x, y| {
-            if let Some(tab) = source.widget() {
-                let icon = gtk::WidgetPaintable::new(Some(&tab));
+            // A still image: the tab itself turns into the outline.
+            if let Some(icon) = source
+                .widget()
+                .map(|tab| gtk::WidgetPaintable::new(Some(&tab)).current_image())
+            {
                 source.set_icon(Some(&icon), x as i32, y as i32);
             }
             Some(gdk::ContentProvider::for_value(&name.to_value()))
@@ -962,21 +996,6 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
     }
     tab.add_controller(drag);
 
-    let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
-    {
-        let ui = ui.clone();
-        let name = name.to_string();
-        drop.connect_drop(move |target, value, x, _| {
-            let Ok(dragged) = value.get::<String>() else {
-                return false;
-            };
-            let after = target.widget().is_some_and(|w| x > w.width() as f64 / 2.0);
-            let (ui, name) = (ui.clone(), name.clone());
-            glib::idle_add_local_once(move || move_tab(&ui, &dragged, &name, after));
-            true
-        });
-    }
-    tab.add_controller(drop);
     tab
 }
 
@@ -1117,13 +1136,81 @@ fn forget_machine(ui: &Rc<App>, name: &str) {
     refresh_tabs(ui);
 }
 
-/// Move the dragged tab next to the one it was dropped on. Only remembered
-/// machines have a place to keep.
-fn move_tab(ui: &Rc<App>, dragged: &str, target: &str, after: bool) {
-    let mut config = Config::load(&ui.config_path);
-    if config.move_machine(dragged, target, after) {
-        save_config(ui, &config);
-        refresh_tabs(ui);
+/// While a tab is dragged over the strip, its outline moves to where it
+/// would drop and the other tabs make room; a drop keeps that order.
+fn install_tab_drop(ui: &Rc<App>) {
+    let Some(strip) = ui.tabs.ancestor(gtk::ScrolledWindow::static_type()) else {
+        return;
+    };
+    let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+    {
+        let ui = Rc::downgrade(ui);
+        drop.connect_motion(move |target, x, _| {
+            let (Some(ui), Some(strip)) = (ui.upgrade(), target.widget()) else {
+                return gdk::DragAction::empty();
+            };
+            let Some(dragged) = ui.dragged_tab.borrow().clone() else {
+                return gdk::DragAction::empty();
+            };
+            place_dragged_tab(&ui.tabs, &dragged, &strip, x);
+            gdk::DragAction::MOVE
+        });
+    }
+    {
+        let ui = Rc::downgrade(ui);
+        drop.connect_drop(move |_, _, _, _| {
+            let Some(ui) = ui.upgrade() else {
+                return false;
+            };
+            if ui.dragged_tab.borrow().is_none() {
+                return false;
+            }
+            let mut order = Vec::new();
+            let mut child = ui.tabs.first_child();
+            while let Some(tab) = child {
+                order.push(tab.widget_name().to_string());
+                child = tab.next_sibling();
+            }
+            let mut config = Config::load(&ui.config_path);
+            if config.set_order(&order) {
+                save_config(&ui, &config);
+            }
+            true
+        });
+    }
+    strip.add_controller(drop);
+}
+
+/// Put the dragged tab before the first other tab whose middle is right of
+/// `x`, measured in `strip`, or last. Measuring against the others, never
+/// the outline, keeps it from flipping back and forth under the pointer.
+fn place_dragged_tab(tabs: &gtk::Box, dragged: &gtk::Widget, strip: &gtk::Widget, x: f64) {
+    let mut before = None;
+    let mut child = tabs.first_child();
+    while let Some(tab) = child {
+        child = tab.next_sibling();
+        if &tab == dragged {
+            continue;
+        }
+        if tab
+            .compute_bounds(strip)
+            .is_some_and(|b| x < (b.x() + b.width() / 2.0) as f64)
+        {
+            before = Some(tab);
+            break;
+        }
+    }
+    match before {
+        Some(next) => {
+            if dragged.next_sibling().as_ref() != Some(&next) {
+                tabs.reorder_child_after(dragged, next.prev_sibling().as_ref());
+            }
+        }
+        None => {
+            if dragged.next_sibling().is_some() {
+                tabs.reorder_child_after(dragged, tabs.last_child().as_ref());
+            }
+        }
     }
 }
 
