@@ -183,17 +183,22 @@ Every crate with `unsafe` documents the safety requirements at each block.
   after two consecutive evaluations of sustained queueing while blocked —
   one TCP loss-recovery stall never cuts. A future UDP transport feeds the
   same estimator inputs (bytes sent, acks, a blocked marker).
-  Above the controller a ladder of seven levels degrades frame rate first
-  (60, 30, 15 fps), then drops the auxiliary chroma stream, then falls to
-  10 fps, then halves the resolution, with 5 fps as the floor; the level is
-  chosen from affordable bits per pixel at the measured rate. During slow start the ladder moves
+  Above the controller the ladder picks the frame rate the measured rate
+  pays for at 0.08 bits per pixel per stream, so text stays sharp and frame
+  rate is what gives: `0.85 x rate / (streams x pixels x 0.08)`, up to the
+  session's ceiling, with 5 fps as the floor; resolution is never reduced.
+  The auxiliary chroma stream goes when even 0.9x that quality cannot pay
+  for it at 30 fps, and comes back only when 1.25x can, so it does not
+  toggle with the rate. A move under 15% of the frame rate is not made,
+  except the last step up to the ceiling, so the cadence does not wander
+  with every rate sample. During slow start the ladder moves
   freely (the seed jump), so a LAN reaches full quality in under a second
-  and a slow link lands on its level at the first real measurement; after
-  that, step-ups need 1.25x headroom and a hold that doubles on a flap. The
-  client stretches a reduced-resolution stream to the full-quality view size
-  (`StreamConfig.view_width/height`) before fitting it to the window, so a
-  rung change never shrinks the picture on screen, and an fps-only rung change reprograms the rate without
-  an encoder rebuild, a keyframe, or a client decoder reset.
+  and a slow link lands on its rung at the first real measurement; after
+  that, a step down waits 2 s or for congestion, and a step up for a hold
+  that doubles on a flap. The controller's ceiling counts the most streams
+  the session has used, so after a drop to one stream the target can still
+  grow to what restoring the second needs. An fps-only rung change reprograms the rate without an
+  encoder rebuild, a keyframe, or a client decoder reset.
   When the screen is still and the link has room, the last frame is
   re-encoded (at most 8 times, 200 ms apart, stopping once a pass codes
   below a fifth of the frame budget), so a picture that arrived soft under
@@ -311,7 +316,7 @@ both ends on the CPU tier (a nested desktop, `--video cpu`,
 OpenH264 (49.5 ms on one thread), and the client's decode from p50
 12.9 ms to 4.3 ms; the bench's damage cadence caps both runs near 30 fps. The server adapts the CBR
 target to the link (`gliff-server/src/rate.rs`); a slow link gives up frame
-rate first, then chroma, then resolution.
+rate first, then chroma, never resolution.
 
 Shaped-link runs (`scripts/bench.sh`, nested Hyprland, 2560x1440 headless,
 2026-09-21):
