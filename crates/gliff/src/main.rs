@@ -193,6 +193,9 @@ struct Session {
     resize_scale: Cell<f64>,
     /// The output zoom last asked of the decoder; a new worker starts at 1.
     zoom: Cell<u32>,
+    /// The active XKB layout group last sent to this session; cleared when the
+    /// keyboard starts going to it so the next key resyncs the remote's group.
+    sent_layout: Cell<Option<u32>>,
     /// The latest frame and its view, painted when the tab is shown.
     last_frame: RefCell<Option<(gdk::Texture, (u32, u32))>>,
     cursor: RefCell<Option<gdk::Cursor>>,
@@ -227,6 +230,7 @@ impl Session {
             resize_requested: Cell::new((0, 0)),
             resize_scale: Cell::new(0.0),
             zoom: Cell::new(1),
+            sent_layout: Cell::new(None),
             last_frame: RefCell::new(None),
             cursor: RefCell::new(None),
             status: RefCell::new(String::new()),
@@ -983,6 +987,7 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     if !is_active(ui, s) {
         release_pressed_keys(ui);
         let previous = ui.active.replace(Some(s.clone()));
+        s.sent_layout.set(None);
         send_locks(ui, s);
         move_local_offer(
             previous.as_ref(),
@@ -1370,6 +1375,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     s.gave_up.set(false);
                     if !s.connected.replace(true) {
                         refresh_tabs(&ui);
+                        s.sent_layout.set(None);
                         send_locks(&ui, &s);
                         sync_capture(&ui);
                     }
@@ -1616,9 +1622,9 @@ fn send(ui: &App, msg: ClientMsg) {
     }
 }
 
-/// Hand the session the local Caps Lock and Num Lock, as the keyboard starts
-/// going to it. Not on every lock change: the lock key itself is forwarded
-/// and toggles both ends.
+/// Hand the session the local Caps Lock, Num Lock, and (when GTK 4.18+ reports
+/// it) active layout index as the keyboard starts going to it. Not on every
+/// lock change: the lock key itself is forwarded and toggles both ends.
 fn send_locks(ui: &App, s: &Session) {
     let display = gtk::prelude::WidgetExt::display(&ui.window);
     let Some(kb) = display.default_seat().and_then(|seat| seat.keyboard()) else {
@@ -1631,11 +1637,88 @@ fn send_locks(ui: &App, s: &Session) {
             num: kb.is_num_locked(),
         },
     );
+    if let Some(group) = device_layout(&kb) {
+        sync_layout_for(s, group);
+    }
 }
 
 fn send_to(s: &Session, msg: ClientMsg) {
     if let Some(tx) = s.input_tx.borrow().as_ref() {
         let _ = tx.send(clipboard::ToWorker::Send(msg));
+    }
+}
+
+/// The seat keyboard's active XKB layout index, when running on GTK 4.18+.
+/// Read dynamically so the crate keeps its GTK 4.14 minimum.
+fn device_layout(kb: &gdk::Device) -> Option<u32> {
+    kb.find_property("active-layout-index")?;
+    u32::try_from(kb.property::<i32>("active-layout-index")).ok()
+}
+
+fn event_layout(controller: &gtk::EventControllerKey) -> Option<u32> {
+    controller.current_event().and_then(|event| {
+        event
+            .downcast_ref::<gdk::KeyEvent>()
+            .map(|key| key.layout())
+    })
+}
+
+/// XKB can wrap a key's reported group when the key is missing a layout.
+/// GTK before 4.18 cannot report the seat's layout count, so keep its
+/// fallback of trusting keys that report more than one layout.
+fn key_event_group(group: u32, key_groups: usize, seat_groups: usize) -> Option<u32> {
+    (key_groups >= seat_groups.max(2)).then_some(group)
+}
+
+fn key_layout(
+    window: &adw::ApplicationWindow,
+    keycode: u32,
+    event_layout: Option<u32>,
+) -> Option<u32> {
+    let group = event_layout?;
+    let display = gtk::prelude::WidgetExt::display(window);
+    let key_groups = display
+        .map_keycode(keycode)?
+        .iter()
+        .filter_map(|(key, _)| usize::try_from(key.group()).ok())
+        .max()?
+        + 1;
+    let seat_groups = display
+        .default_seat()
+        .and_then(|seat| seat.keyboard())
+        .filter(|kb| kb.find_property("layout-names").is_some())
+        .map_or(0, |kb| kb.property::<glib::StrV>("layout-names").len());
+    key_event_group(group, key_groups, seat_groups)
+}
+
+fn send_key_for(s: &Session, keycode: u32, pressed: bool, group: Option<u32>) {
+    // The event records the group at the time of the key, even when GTK
+    // has already received a later layout change. Keep a press behind its
+    // own layout and let XKB process releases before any correction.
+    if let Some(group) = group.filter(|_| pressed) {
+        sync_layout_for(s, group);
+    }
+    send_to(s, ClientMsg::Key { keycode, pressed });
+    match group {
+        Some(group) if !pressed => sync_layout_for(s, group),
+        // A key without a usable group may itself toggle the layout.
+        None => s.sent_layout.set(None),
+        _ => {}
+    }
+}
+
+fn sync_layout_for(s: &Session, layout: u32) {
+    if !s.connected.get() || s.sent_layout.get() == Some(layout) {
+        return;
+    }
+    send_to(s, ClientMsg::Layout { group: layout });
+    s.sent_layout.set(Some(layout));
+}
+
+/// Keep the active session's XKB layout group in step with the client's.
+fn sync_layout(ui: &App, layout: u32) {
+    if let Some(s) = active(ui) {
+        sync_layout_for(&s, layout);
     }
 }
 
@@ -1906,14 +1989,8 @@ fn install_input_handlers(
         let hotkey = hotkey.clone();
         let last_tap = last_tap.clone();
         key.connect_key_pressed(move |controller, keyval, keycode, state| {
-            let group = controller
-                .current_event()
-                .and_then(|event| {
-                    event
-                        .downcast_ref::<gdk::KeyEvent>()
-                        .map(|key| key.layout())
-                })
-                .unwrap_or(0) as i32;
+            let layout = event_layout(controller);
+            let group = layout.unwrap_or(0) as i32;
             let base_state =
                 state & !(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::LOCK_MASK);
             let unshifted = gtk::prelude::WidgetExt::display(&window)
@@ -1927,34 +2004,64 @@ fn install_input_handlers(
             let code = keycode.saturating_sub(8);
             tracing::debug!(code, "key pressed");
             if track_key(&ui, code, true) {
-                send(
-                    &ui,
-                    ClientMsg::Key {
-                        keycode: code,
-                        pressed: true,
-                    },
-                );
+                if let Some(s) = active(&ui) {
+                    send_key_for(&s, code, true, key_layout(&window, keycode, layout));
+                }
             }
             glib::Propagation::Stop
         });
     }
     {
         let ui = ui.clone();
-        key.connect_key_released(move |_, _keyval, keycode, _state| {
+        let window = window.clone();
+        key.connect_key_released(move |controller, _keyval, keycode, _state| {
+            let layout = event_layout(controller);
             let code = keycode.saturating_sub(8);
             tracing::debug!(code, "key released");
             if track_key(&ui, code, false) {
-                send(
-                    &ui,
-                    ClientMsg::Key {
-                        keycode: code,
-                        pressed: false,
-                    },
-                );
+                if let Some(s) = active(&ui) {
+                    send_key_for(&s, code, false, key_layout(&window, keycode, layout));
+                }
             }
         });
     }
     video.add_controller(key);
+
+    // On GTK 4.18+, follow seat keyboard layout changes while the picture holds
+    // focus (for example when `wl_keyboard.modifiers` arrives on focus enter or
+    // after `hyprctl switchxkblayout`). Defer to an idle so any queued key
+    // events from the same Wayland batch (such as an XKB `grp:*` toggle key)
+    // are forwarded first; otherwise `Layout(new)` would arrive ahead of the
+    // toggle key and the server would toggle a second time.
+    if let Some(kb) = gtk::prelude::WidgetExt::display(window)
+        .default_seat()
+        .and_then(|seat| seat.keyboard())
+    {
+        if kb.find_property("active-layout-index").is_some() {
+            let weak = Rc::downgrade(ui);
+            let queued = Rc::new(Cell::new(false));
+            kb.connect_notify_local(Some("active-layout-index"), move |kb, _| {
+                if queued.replace(true) {
+                    return;
+                }
+                let weak = weak.clone();
+                let queued = queued.clone();
+                let kb = kb.clone();
+                glib::idle_add_local_once(move || {
+                    queued.set(false);
+                    let Some(ui) = weak.upgrade() else {
+                        return;
+                    };
+                    if !ui.video_focused.get() {
+                        return;
+                    }
+                    if let Some(group) = device_layout(&kb) {
+                        sync_layout(&ui, group);
+                    }
+                });
+            });
+        }
+    }
 
     // Pointer motion, and the capture itself: the remote gets the keyboard
     // only while the pointer is over the picture, so the header bar and
@@ -2105,6 +2212,7 @@ fn install_input_handlers(
             ui.video_focused.set(true);
             sync_capture(&ui);
             if let Some(s) = active(&ui) {
+                s.sent_layout.set(None);
                 send_locks(&ui, &s);
             }
         });
@@ -2332,6 +2440,66 @@ mod tests {
         let (tx, rx) = unbounded_channel();
         *s.input_tx.borrow_mut() = Some(tx);
         (s, rx)
+    }
+
+    #[test]
+    fn queued_letter_uses_its_layout_before_idle_sync() {
+        let (s, mut rx) = session_with_input();
+        s.connected.set(true);
+        s.sent_layout.set(Some(0));
+
+        let group = key_event_group(1, 2, 2);
+        send_key_for(&s, 21, true, group);
+        sync_layout_for(&s, 1);
+
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            clipboard::ToWorker::Send(ClientMsg::Layout { group: 1 })
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            clipboard::ToWorker::Send(ClientMsg::Key {
+                keycode: 21,
+                pressed: true
+            })
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn layout_toggle_key_precedes_the_next_letters_layout() {
+        let (s, mut rx) = session_with_input();
+        s.connected.set(true);
+        s.sent_layout.set(Some(0));
+
+        send_key_for(&s, 100, true, key_event_group(0, 1, 2));
+        send_key_for(&s, 100, false, key_event_group(0, 1, 2));
+        send_key_for(&s, 21, true, key_event_group(1, 2, 2));
+
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            clipboard::ToWorker::Send(ClientMsg::Key {
+                keycode: 100,
+                pressed: true
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            clipboard::ToWorker::Send(ClientMsg::Key {
+                keycode: 100,
+                pressed: false
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            clipboard::ToWorker::Send(ClientMsg::Layout { group: 1 })
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            clipboard::ToWorker::Send(ClientMsg::Key { keycode: 21, .. })
+        ));
+        assert!(key_event_group(0, 2, 3).is_none());
+        assert_eq!(key_event_group(1, 2, 0), Some(1));
     }
 
     /// What a session's worker was sent about the local clipboard.
