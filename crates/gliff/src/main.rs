@@ -350,6 +350,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .propagate_natural_width(true)
         .build();
     install_wheel_scroll(&tabs_scroller);
+    install_drag_autoscroll(&tabs_scroller);
     header.pack_start(&tabs_scroller);
     header.pack_start(&add_btn);
     header.pack_start(&add_revealer);
@@ -1027,6 +1028,79 @@ fn install_wheel_scroll(scroller: &gtk::ScrolledWindow) {
         glib::Propagation::Stop
     });
     scroller.add_controller(scroll);
+}
+
+/// How close to an edge of the tab strip, in pixels, a dragged tab scrolls
+/// it, and how fast it scrolls at the very edge, in pixels a second.
+const AUTOSCROLL_EDGE: f64 = 48.0;
+const AUTOSCROLL_SPEED: f64 = 900.0;
+
+/// Scroll velocity for a drag at `x` across a strip `width` wide: negative
+/// near the left edge, positive near the right, faster the closer it is.
+fn autoscroll_velocity(x: f64, width: f64) -> f64 {
+    let edge = AUTOSCROLL_EDGE.min(width / 2.0);
+    if edge <= 0.0 {
+        return 0.0;
+    }
+    if x < edge {
+        -AUTOSCROLL_SPEED * (edge - x.max(0.0)) / edge
+    } else if x > width - edge {
+        AUTOSCROLL_SPEED * (x.min(width) - (width - edge)) / edge
+    } else {
+        0.0
+    }
+}
+
+/// With the scrollbar hidden, a tab dragged to an edge of the strip scrolls
+/// it, so it can be dropped next to tabs that were out of view. The frame
+/// clock ticks only while a drag is over the strip.
+fn install_drag_autoscroll(scroller: &gtk::ScrolledWindow) {
+    let motion = gtk::DropControllerMotion::new();
+    let x = Rc::new(Cell::new(None::<f64>));
+    let tick = Rc::new(RefCell::new(None::<gtk::TickCallbackId>));
+    {
+        let (x, tick) = (x.clone(), tick.clone());
+        motion.connect_enter(move |c, at, _| {
+            x.set(Some(at));
+            let Some(widget) = c.widget() else {
+                return;
+            };
+            if tick.borrow().is_some() {
+                return;
+            }
+            let Ok(scroller) = widget.downcast::<gtk::ScrolledWindow>() else {
+                return;
+            };
+            let x = x.clone();
+            let last = Cell::new(None::<i64>);
+            let id = scroller.add_tick_callback(move |scroller, clock| {
+                let now = clock.frame_time();
+                let dt = last
+                    .replace(Some(now))
+                    .map_or(0.0, |t| (now - t) as f64 / 1e6);
+                if let Some(at) = x.get() {
+                    let v = autoscroll_velocity(at, scroller.width() as f64);
+                    if v != 0.0 {
+                        let adj = scroller.hadjustment();
+                        adj.set_value(adj.value() + v * dt.min(0.1));
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+            tick.replace(Some(id));
+        });
+    }
+    {
+        let x = x.clone();
+        motion.connect_motion(move |_, at, _| x.set(Some(at)));
+    }
+    motion.connect_leave(move |_| {
+        x.set(None);
+        if let Some(id) = tick.borrow_mut().take() {
+            id.remove();
+        }
+    });
+    scroller.add_controller(motion);
 }
 
 /// Show a machine's tab: switch to its running session, retrying one whose
@@ -2894,6 +2968,33 @@ mod tests {
         assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // first tap forwarded
         assert!(hk.matches(gdk::Key::Escape, none, None, &lt)); // quick second releases
         assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // counter reset
+    }
+}
+
+#[cfg(test)]
+mod autoscroll_tests {
+    use super::{autoscroll_velocity, AUTOSCROLL_EDGE, AUTOSCROLL_SPEED};
+
+    #[test]
+    fn still_away_from_the_edges() {
+        assert_eq!(autoscroll_velocity(200.0, 400.0), 0.0);
+        assert_eq!(autoscroll_velocity(AUTOSCROLL_EDGE, 400.0), 0.0);
+    }
+
+    #[test]
+    fn faster_toward_each_edge() {
+        assert_eq!(autoscroll_velocity(0.0, 400.0), -AUTOSCROLL_SPEED);
+        assert_eq!(autoscroll_velocity(400.0, 400.0), AUTOSCROLL_SPEED);
+        let near = autoscroll_velocity(AUTOSCROLL_EDGE / 2.0, 400.0);
+        assert!(near < 0.0 && near > -AUTOSCROLL_SPEED);
+        assert!(autoscroll_velocity(390.0, 400.0) > autoscroll_velocity(370.0, 400.0));
+    }
+
+    #[test]
+    fn a_narrow_strip_splits_into_two_halves() {
+        assert!(autoscroll_velocity(10.0, 40.0) < 0.0);
+        assert!(autoscroll_velocity(30.0, 40.0) > 0.0);
+        assert_eq!(autoscroll_velocity(5.0, 0.0), 0.0);
     }
 }
 
