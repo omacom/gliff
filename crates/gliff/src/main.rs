@@ -915,13 +915,17 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
         });
     }
 
-    // Drag to reorder. The source runs in the capture phase so a drag
-    // starting on the name wins over the button's click and the header's
-    // window move.
+    // Drag to reorder. The source runs in the capture phase so it sees a
+    // drag before the header does, and claims it once it starts: an
+    // unclaimed drag also reaches the header's window handle, which moves
+    // (and on Hyprland floats) the whole window and takes the pointer.
     let drag = gtk::DragSource::builder()
         .actions(gdk::DragAction::MOVE)
         .propagation_phase(gtk::PropagationPhase::Capture)
         .build();
+    drag.connect_drag_begin(|source, _| {
+        source.set_state(gtk::EventSequenceState::Claimed);
+    });
     {
         let name = name.to_string();
         drag.connect_prepare(move |source, x, y| {
@@ -997,7 +1001,9 @@ fn install_drag_autoscroll(scroller: &gtk::ScrolledWindow) {
             let last = Cell::new(None::<i64>);
             let id = scroller.add_tick_callback(move |scroller, clock| {
                 let now = clock.frame_time();
-                let dt = last.replace(Some(now)).map_or(0.0, |t| (now - t) as f64 / 1e6);
+                let dt = last
+                    .replace(Some(now))
+                    .map_or(0.0, |t| (now - t) as f64 / 1e6);
                 if let Some(at) = x.get() {
                     let v = autoscroll_velocity(at, scroller.width() as f64);
                     if v != 0.0 {
