@@ -168,6 +168,7 @@ pub struct Encoder {
     /// Imported capture buffers, keyed by the caller's buffer id.
     imports: HashMap<u64, Image>,
     settings: EncoderSettings,
+    one_at_a_time: bool,
 }
 
 impl Encoder {
@@ -189,6 +190,10 @@ impl Encoder {
         } else {
             None
         };
+        let one_at_a_time = dual && encodes_one_at_a_time(&gpu.va.vendor);
+        if one_at_a_time {
+            tracing::info!("the aux encode waits for the main encode on this driver");
+        }
         Ok(Self {
             gpu: gpu.clone(),
             timeline: Timeline::new(gpu)?,
@@ -198,6 +203,7 @@ impl Encoder {
             aux,
             imports: HashMap::new(),
             settings,
+            one_at_a_time,
         })
     }
 
@@ -301,13 +307,16 @@ impl Encoder {
                 Ok(())
             })?;
         // Submit both encodes, then wait: the main stream's readback overlaps
-        // the aux encode on the GPU.
+        // the aux encode on the GPU. Where two encodes at once can hang the
+        // encoder, the aux encode starts after the main one finishes.
         let main_pending = self.main.submit(force_keyframe)?;
-        let aux_pending = match &mut self.aux {
-            Some(a) => Some(a.submit(force_keyframe)?),
-            None => None,
+        let (main, aux_pending) = if self.one_at_a_time {
+            let main = self.main.finish(main_pending)?;
+            (main, self.submit_aux(force_keyframe)?)
+        } else {
+            let aux_pending = self.submit_aux(force_keyframe)?;
+            (self.main.finish(main_pending)?, aux_pending)
         };
-        let main = self.main.finish(main_pending)?;
         let aux = match (&mut self.aux, aux_pending) {
             (Some(a), Some(pending)) => Some(a.finish(pending)?),
             _ => None,
@@ -318,6 +327,22 @@ impl Encoder {
             aux: aux.map(|a| a.data),
         })
     }
+
+    fn submit_aux(&mut self, force_keyframe: bool) -> Result<Option<Pending>> {
+        match &mut self.aux {
+            Some(a) => Ok(Some(a.submit(force_keyframe)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Two H.264 encodes in flight at once on Mesa's radeonsi (VCE, VCN) are
+/// the suspected trigger of GPU hangs that need a reboot
+/// (https://github.com/omacom/gliff/issues/171,
+/// https://github.com/omacom/gliff/issues/221). Mesa names radeonsi in the
+/// vendor string from 23.3 on; older Mesa keeps the overlap.
+fn encodes_one_at_a_time(vendor: &str) -> bool {
+    vendor.contains("radeonsi")
 }
 
 /// A finished display frame: a linear BGRX dmabuf the display side imports.
@@ -948,5 +973,22 @@ mod tests {
         // An aux picture short of the bottom rows the shader fetches.
         assert!(check_covers((1920, 544), (1920, 1080)).is_err());
         assert!(check_covers((1904, 1088), (1920, 1080)).is_err());
+    }
+
+    #[test]
+    fn only_mesa_radeonsi_encodes_one_stream_at_a_time() {
+        assert!(encodes_one_at_a_time(
+            "Mesa Gallium driver 26.3.2 for AMD Radeon 8060S Graphics (radeonsi, gfx1151, ACO, DRM 3.64, 7.3.6-17-omarchy)"
+        ));
+        assert!(encodes_one_at_a_time(
+            "Mesa Gallium driver 26.3.1 for AMD Radeon Pro Vega II (radeonsi, vega20, ACO, DRM 3.64, 7.3.6)"
+        ));
+        for vendor in [
+            "Intel iHD driver for Intel(R) Gen Graphics - 25.3.4 ()",
+            "Intel i965 driver for Intel(R) Haswell Mobile - 2.4.1",
+            "VA-API NVDEC driver [direct backend]",
+        ] {
+            assert!(!encodes_one_at_a_time(vendor));
+        }
     }
 }
