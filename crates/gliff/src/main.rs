@@ -887,18 +887,7 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
     action.add_controller(hover);
 
     // The handlers rebuild the tabs, so they run once the click is done
-    // with the widget that received it. The action button claims its own
-    // clicks, so this sees only the rest of the tab.
-    let click = gtk::GestureClick::builder().button(1).build();
-    {
-        let ui = ui.clone();
-        let name = name.to_string();
-        click.connect_released(move |_, _, _, _| {
-            let (ui, name) = (ui.clone(), name.clone());
-            glib::idle_add_local_once(move || select_tab(&ui, &name));
-        });
-    }
-    tab.add_controller(click);
+    // with the widget that received it.
     {
         let ui = ui.clone();
         let name = name.to_string();
@@ -914,13 +903,53 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
         });
     }
 
-    // Drag to reorder. The source runs in the capture phase so a drag
-    // starting on the name wins over the button's click and the header's
-    // window move.
+    // Drag to reorder, and click to select. A press anywhere on the tab
+    // but its action button is claimed at once, in the capture phase, so
+    // the header's window handle never sees it: GTK starts a drag only
+    // 100ms after the press, and a quicker move would otherwise reach the
+    // handle first, which moves (on Hyprland, floats) the whole window. The
+    // claim also keeps the press from any click gesture on the tab, so a
+    // press that ends without a drag is the click.
     let drag = gtk::DragSource::builder()
         .actions(gdk::DragAction::MOVE)
         .propagation_phase(gtk::PropagationPhase::Capture)
         .build();
+    // Whether the current press is a click: not on the action button, and
+    // no drag started or the press was cancelled.
+    let clicking = Rc::new(Cell::new(false));
+    {
+        let (action, clicking) = (action.clone(), clicking.clone());
+        drag.connect_begin(move |source, sequence| {
+            let on_action = source.point(sequence).is_some_and(|(x, y)| {
+                source
+                    .widget()
+                    .and_then(|tab| tab.pick(x, y, gtk::PickFlags::DEFAULT))
+                    .is_some_and(|w| w == action || w.is_ancestor(&action))
+            });
+            clicking.set(!on_action);
+            if !on_action {
+                source.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+    }
+    {
+        let clicking = clicking.clone();
+        drag.connect_drag_begin(move |_, _| clicking.set(false));
+    }
+    {
+        let clicking = clicking.clone();
+        drag.connect_cancel(move |_, _| clicking.set(false));
+    }
+    {
+        let ui = ui.clone();
+        let name = name.to_string();
+        drag.connect_end(move |_, _| {
+            if clicking.replace(false) {
+                let (ui, name) = (ui.clone(), name.clone());
+                glib::idle_add_local_once(move || select_tab(&ui, &name));
+            }
+        });
+    }
     {
         let name = name.to_string();
         drag.connect_prepare(move |source, x, y| {
