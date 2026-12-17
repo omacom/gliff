@@ -143,14 +143,17 @@ struct App {
     /// keyboard stays local until the pointer leaves, or the picture is
     /// clicked.
     released: Cell<bool>,
+    /// True while the compositor marks the window suspended or minimized (e.g.
+    /// on another workspace), so video streaming can pause until shown again.
+    window_suspended: Cell<bool>,
     config_path: PathBuf,
     cli: Cli,
     keymap: keymap::Keymap,
 }
 
-/// One connection to a machine. Every session keeps streaming while the
-/// window shows another, so switching tabs is instant; only the shown one
-/// gets input.
+/// One connection to a machine. Background tabs keep their connection alive
+/// while pausing video streaming so switching tabs resumes promptly without
+/// burning CPU or bandwidth while hidden; only the shown one gets input.
 struct Session {
     /// The tab's name: `user@host`, or the address of a dev `--connect`.
     name: String,
@@ -193,6 +196,11 @@ struct Session {
     resize_scale: Cell<f64>,
     /// The output zoom last asked of the decoder; a new worker starts at 1.
     zoom: Cell<u32>,
+    /// Last visibility state sent to the current worker (`true` = shown).
+    visible_sent: Cell<bool>,
+    /// Bumped on every visibility transition so an earlier hide timer never
+    /// clears `last_frame` after the tab was shown and hidden again.
+    visibility_gen: Cell<u64>,
     /// The latest frame and its view, painted when the tab is shown.
     last_frame: RefCell<Option<(gdk::Texture, (u32, u32))>>,
     cursor: RefCell<Option<gdk::Cursor>>,
@@ -227,6 +235,8 @@ impl Session {
             resize_requested: Cell::new((0, 0)),
             resize_scale: Cell::new(0.0),
             zoom: Cell::new(1),
+            visible_sent: Cell::new(true),
+            visibility_gen: Cell::new(0),
             last_frame: RefCell::new(None),
             cursor: RefCell::new(None),
             status: RefCell::new(String::new()),
@@ -442,12 +452,14 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         view_scale: Cell::new(1.0),
         pressed_keys: RefCell::new(BTreeSet::new()),
         released: Cell::new(false),
+        window_suspended: Cell::new(false),
         config_path: Config::default_path(),
         cli: cli.clone(),
         keymap: keymap::watch(),
     });
 
     install_input_handlers(&ui, &video, &window, hotkey);
+    install_visibility_handler(&ui, &window);
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
     refresh_tabs(&ui);
@@ -525,12 +537,17 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     // closed, then any named on the command line, which is shown first.
     let config = Config::load(&ui.config_path);
     let from_cli = endpoints_from_cli(cli);
+    let mut deferred_starts: Vec<Rc<Session>> = Vec::new();
     for machine in &config.open {
-        open_session(&ui, ssh_endpoint(cli, machine));
+        let s = Rc::new(Session::new(ssh_endpoint(cli, machine)));
+        ui.sessions.borrow_mut().push(s.clone());
+        deferred_starts.push(s);
     }
     for endpoint in from_cli.iter().cloned() {
         if find_session(&ui, machine_name(&endpoint)).is_none() {
-            open_session(&ui, endpoint);
+            let s = Rc::new(Session::new(endpoint));
+            ui.sessions.borrow_mut().push(s.clone());
+            deferred_starts.push(s);
         }
     }
     // The address bar showed for the empty tabs; with sessions open it
@@ -543,7 +560,17 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .and_then(|name| find_session(&ui, &name))
         .or_else(|| ui.sessions.borrow().first().cloned());
     match first {
-        Some(first) => show_session(&ui, &first),
+        Some(first) => {
+            show_session(&ui, &first);
+            // Start the active tab first so it opens the single GPU context
+            // while background tabs connect hibernated (zero GPU/decoder RAM).
+            start_session(ui.clone(), first.clone());
+            for s in deferred_starts {
+                if !Rc::ptr_eq(&s, &first) {
+                    start_session(ui.clone(), s);
+                }
+            }
+        }
         None if ui.tabs.first_child().is_none() => {
             entry.grab_focus();
         }
@@ -662,6 +689,90 @@ fn is_active(ui: &App, s: &Rc<Session>) -> bool {
         .borrow()
         .as_ref()
         .is_some_and(|a| Rc::ptr_eq(a, s))
+}
+
+/// Whether `s` is currently visible on screen: it is the active tab and the
+/// window is mapped and neither suspended nor minimized by the compositor.
+fn session_visible(ui: &App, s: &Rc<Session>) -> bool {
+    is_active(ui, s) && !ui.window_suspended.get() && ui.window.is_visible()
+}
+
+/// Notify any worker whose visibility changed so background tabs and windows
+/// on hidden workspaces pause video streaming, and release cached dmabuf
+/// textures once a background tab has stayed hidden past the grace period.
+fn sync_visibility(ui: &Rc<App>) {
+    for s in ui.sessions.borrow().iter() {
+        let visible = session_visible(ui, s);
+        if s.visible_sent.replace(visible) != visible {
+            let vgen = s.visibility_gen.get().wrapping_add(1);
+            s.visibility_gen.set(vgen);
+            if let Some(tx) = s.input_tx.borrow().as_ref() {
+                let _ = tx.send(clipboard::ToWorker::SetVisible(visible));
+            }
+            if !visible {
+                let weak_ui = Rc::downgrade(ui);
+                let weak_s = Rc::downgrade(s);
+                glib::timeout_add_local_once(Duration::from_secs(5), move || {
+                    if let (Some(ui), Some(s)) = (weak_ui.upgrade(), weak_s.upgrade()) {
+                        if s.visibility_gen.get() == vgen && !session_visible(&ui, &s) {
+                            s.last_frame.borrow_mut().take();
+                            if is_active(&ui, &s) {
+                                ui.frame.clear();
+                            }
+                            net::trim_allocator();
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Clear a stuck `SUSPENDED` state when real user input arrives inside a
+/// visible window so both the worker and `poll_frames` resume together.
+fn wake_on_user_input(ui: &Rc<App>) {
+    if ui.window.is_visible() && ui.window_suspended.replace(false) {
+        tracing::debug!("user input arrived while suspended; resuming visibility");
+        sync_visibility(ui);
+    }
+}
+
+/// Watch the toplevel surface state so windows moved to an inactive workspace,
+/// minimized, or hidden pause streaming and resume cleanly when shown again.
+fn install_visibility_handler(ui: &Rc<App>, window: &adw::ApplicationWindow) {
+    let ui_vis = ui.clone();
+    window.connect_visible_notify(move |_| {
+        sync_visibility(&ui_vis);
+    });
+    let ui_active = ui.clone();
+    window.connect_is_active_notify(move |w| {
+        if w.is_active() && ui_active.window_suspended.replace(false) {
+            tracing::debug!("window became active; resuming visibility");
+            sync_visibility(&ui_active);
+        }
+    });
+    let ui = ui.clone();
+    window.connect_realize(move |window| {
+        let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() else {
+            return;
+        };
+        let is_hidden = |state: gdk::ToplevelState| {
+            state.intersects(gdk::ToplevelState::SUSPENDED | gdk::ToplevelState::MINIMIZED)
+                && !state.contains(gdk::ToplevelState::FOCUSED)
+        };
+        let suspended = is_hidden(toplevel.state());
+        if ui.window_suspended.replace(suspended) != suspended {
+            sync_visibility(&ui);
+        }
+        let ui = ui.clone();
+        toplevel.connect_state_notify(move |t| {
+            let suspended = is_hidden(t.state());
+            if ui.window_suspended.replace(suspended) != suspended {
+                tracing::debug!(suspended, "window visibility changed");
+                sync_visibility(&ui);
+            }
+        });
+    });
 }
 
 /// Every running session's input. A local clipboard change revokes the
@@ -959,12 +1070,12 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
 fn select_tab(ui: &Rc<App>, name: &str) {
     match find_session(ui, name) {
         Some(s) => {
+            show_session(ui, &s);
             if s.gave_up.get() {
                 s.retries.set(0);
                 s.gave_up.set(false);
                 start_session(ui.clone(), s.clone());
             }
-            show_session(ui, &s);
         }
         None => open_session(ui, ssh_endpoint(&ui.cli, name)),
     }
@@ -974,8 +1085,8 @@ fn select_tab(ui: &Rc<App>, name: &str) {
 fn open_session(ui: &Rc<App>, endpoint: Endpoint) {
     let s = Rc::new(Session::new(endpoint));
     ui.sessions.borrow_mut().push(s.clone());
-    start_session(ui.clone(), s.clone());
     show_session(ui, &s);
+    start_session(ui.clone(), s.clone());
 }
 
 /// Make `s` the session the window shows and sends input to.
@@ -1005,6 +1116,7 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     ui.video.set_cursor(s.cursor.borrow().as_ref());
     // A background session kept the size the window had when it was last
     // shown.
+    sync_visibility(ui);
     request_resize(ui);
     request_zoom(ui);
     refresh_tabs(ui);
@@ -1016,6 +1128,7 @@ fn show_nothing(ui: &Rc<App>) {
     release_pressed_keys(ui);
     let previous = ui.active.take();
     revoke_local_offer(previous.as_ref(), ui.cli.no_clipboard);
+    sync_visibility(ui);
     ui.window.set_title(Some("Gliff"));
     show_status(ui, "Not connected");
     ui.stats.set_text("");
@@ -1167,6 +1280,13 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let endpoint = s.endpoint.clone();
     let video = gliff_sw::VideoMode::resolve(ui.cli.video.as_deref());
     let keymap = ui.keymap.clone();
+    let visible = session_visible(&ui, &s);
+    s.visible_sent.set(visible);
+    if is_active(&ui, &s) && !ui.cli.no_clipboard {
+        if let Some(watch) = ui.local_clipboard.borrow().as_ref() {
+            watch.reoffer();
+        }
+    }
     std::thread::Builder::new()
         .name("gliff-net".into())
         .spawn(move || {
@@ -1177,6 +1297,7 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
                 status: status_tx,
                 input: input_rx,
                 keymap,
+                visible,
             }
             .run();
         })
@@ -1259,7 +1380,8 @@ fn reconnect_status(error: Option<&str>, attempt: u32) -> String {
 }
 
 /// Pull decoded frames on the GTK main loop, latest-wins. The shown session
-/// paints them; every session keeps its latest for when its tab is shown.
+/// paints them; hidden sessions keep their latest briefly before releasing it
+/// once hibernated.
 fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u64) {
     glib::timeout_add_local(Duration::from_millis(8), move || {
         if s.generation.get() != generation {
@@ -1278,6 +1400,13 @@ fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u
             }
         }
         if let Some(p) = latest {
+            // Skip texture upload when this session is not visible; the
+            // worker already pauses/discards frames while hidden, and any
+            // in-flight frame dropped here preserves `last_frame` for an
+            // instant switch-back until the fresh keyframe arrives.
+            if !session_visible(&ui, &s) {
+                return glib::ControlFlow::Continue;
+            }
             match frame_texture(p.frame) {
                 Ok(texture) => {
                     // Geometry follows the frame that really paints, so the
@@ -1926,6 +2055,7 @@ fn install_input_handlers(
             }
             let code = keycode.saturating_sub(8);
             tracing::debug!(code, "key pressed");
+            wake_on_user_input(&ui);
             if track_key(&ui, code, true) {
                 send(
                     &ui,
@@ -2025,6 +2155,7 @@ fn install_input_handlers(
                 gdk::EventType::ButtonPress | gdk::EventType::TouchBegin
             );
             if pressed {
+                wake_on_user_input(&ui);
                 ui.released.set(false);
                 video.grab_focus();
             }
