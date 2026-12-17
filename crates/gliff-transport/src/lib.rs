@@ -22,7 +22,10 @@ use minicbor::{Decode, Encode};
 use std::io::IoSlice;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub use ssh::{spawn_ssh, SshTarget};
+pub use ssh::{
+    fallback_ssh_target, spawn_ssh, spawn_ssh_with_options, ssh_auth_probe, SshAuthInfo,
+    SshFallback, SshStderr, SshStream, SshTarget,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
