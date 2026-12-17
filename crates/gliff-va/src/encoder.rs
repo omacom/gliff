@@ -19,9 +19,10 @@ use crate::{Error, Result};
 const LOG2_MAX_FRAME_NUM_MINUS4: u8 = 12;
 const LOG2_MAX_POC_LSB_MINUS4: u8 = 12;
 const PIC_INIT_QP: u8 = 26;
-/// Starting QP for VBR on the i965 driver. Its default is visibly soft; 18
-/// is sharp and spends about 10% more bits than 22.
-const I965_VBR_INITIAL_QP: u32 = 18;
+/// Starting QP for VBR on the i965 driver. Its default is visibly soft; 16
+/// keeps desktop text crisp from the first frame while staying well inside
+/// LAN budgets.
+const I965_VBR_INITIAL_QP: u32 = 16;
 const LEVEL_IDC: u8 = 51;
 
 #[derive(Debug, Clone)]
@@ -68,6 +69,7 @@ pub struct H264Encoder {
     started: bool,
     pending_rate: Option<(u32, u32, u32)>,
     rate_control: u32,
+    is_i965: bool,
 }
 
 impl H264Encoder {
@@ -150,6 +152,7 @@ impl H264Encoder {
             started: false,
             pending_rate: None,
             rate_control,
+            is_i965: display.vendor.contains("i965"),
         })
     }
 
@@ -171,15 +174,35 @@ impl H264Encoder {
         self.set_rate(bitrate, self.settings.framerate, self.settings.vbv_ms);
     }
 
-    /// Change the CBR target, the frame rate it is spread over and the
+    /// Change the target bitrate, the frame rate it is spread over and the
     /// rate-control buffer, from the next frame on.
+    ///
+    /// On Intel `i965`, sending rate-control buffers resets the driver's RC
+    /// state, so small non-congestion drifts (< 10%) are debounced while
+    /// congestion cuts (<= 75% of current bitrate) apply immediately.
     pub fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32) {
-        if bitrate != self.settings.bitrate
-            || framerate != self.settings.framerate
-            || vbv_ms != self.settings.vbv_ms
+        let framerate = framerate.max(1);
+        let vbv_ms = vbv_ms.max(20);
+        if bitrate == self.settings.bitrate
+            && framerate == self.settings.framerate
+            && vbv_ms == self.settings.vbv_ms
         {
-            self.pending_rate = Some((bitrate, framerate.max(1), vbv_ms.max(20)));
+            return;
         }
+        if self.is_i965
+            && self.started
+            && !i965_rate_update_due(
+                (
+                    self.settings.bitrate,
+                    self.settings.framerate,
+                    self.settings.vbv_ms,
+                ),
+                (bitrate, framerate, vbv_ms),
+            )
+        {
+            return;
+        }
+        self.pending_rate = Some((bitrate, framerate, vbv_ms));
     }
 
     /// Encode the input surface. The caller must have finished writing it.
@@ -534,7 +557,7 @@ pub(crate) fn parameter_sets(s: &EncoderSettings) -> (Sps, Pps) {
     (sps, pps)
 }
 
-/// CBR, except on the verified Haswell i965 path. Its rate control may
+/// CBR, except on the Haswell / Ivy Bridge i965 path. Its rate control may
 /// not pad the stream with bit stuffing off, and then logs "Unrepairable
 /// overflow!" on near-static content; VBR needs no padding, at a sharper
 /// starting QP than the driver's default.
@@ -549,9 +572,21 @@ fn pick_rate_control(display: &Display, caps: &Caps) -> u32 {
 }
 
 fn use_i965_vbr(vendor: &str, supported: u32) -> bool {
+    let lower = vendor.to_ascii_lowercase();
     vendor.contains("i965")
-        && vendor.to_ascii_lowercase().contains("haswell")
+        && (lower.contains("haswell")
+            || lower.contains("ivybridge")
+            || lower.contains("ivy bridge"))
         && supported & va::VA_RC_VBR != 0
+}
+
+fn i965_rate_update_due(current: (u32, u32, u32), wanted: (u32, u32, u32)) -> bool {
+    let ((cur_br, cur_fps, cur_vbv), (new_br, new_fps, new_vbv)) = (current, wanted);
+    if (new_br as f64) <= cur_br as f64 * 0.75 {
+        return true;
+    }
+    let rel = |a: u32, b: u32| (b as f64 - a as f64).abs() / a.max(1) as f64;
+    cur_vbv != new_vbv || rel(cur_br, new_br) >= 0.10 || rel(cur_fps, new_fps) >= 0.10
 }
 
 #[cfg(test)]
@@ -563,6 +598,14 @@ mod driver_tests {
         let supported = va::VA_RC_CBR | va::VA_RC_VBR;
         assert!(use_i965_vbr(
             "Intel i965 driver for Intel(R) Haswell Mobile",
+            supported
+        ));
+        assert!(use_i965_vbr(
+            "Intel i965 driver for Intel(R) Ivybridge Mobile",
+            supported
+        ));
+        assert!(use_i965_vbr(
+            "Intel i965 driver for Intel(R) Ivy Bridge Desktop",
             supported
         ));
         for vendor in [
@@ -577,6 +620,30 @@ mod driver_tests {
         assert!(!use_i965_vbr(
             "Intel i965 driver for Intel(R) Haswell",
             va::VA_RC_CBR
+        ));
+        assert!(!use_i965_vbr(
+            "Intel i965 driver for Intel(R) Ivybridge Mobile",
+            va::VA_RC_CBR
+        ));
+    }
+
+    #[test]
+    fn i965_debounces_small_rate_drifts_but_applies_congestion_cuts() {
+        assert!(!i965_rate_update_due(
+            (10_000_000, 30, 500),
+            (10_500_000, 30, 500)
+        ));
+        assert!(i965_rate_update_due(
+            (10_000_000, 30, 500),
+            (11_100_000, 30, 500)
+        ));
+        assert!(i965_rate_update_due(
+            (10_000_000, 30, 500),
+            (7_000_000, 30, 500)
+        ));
+        assert!(i965_rate_update_due(
+            (10_000_000, 30, 500),
+            (10_000_000, 30, 100)
         ));
     }
 }

@@ -109,38 +109,51 @@ that probe order, when a new generation fails:
 - **Coded buffer status.** `VA_CODED_BUF_STATUS_*` bits are logged; a
   `BAD_BITSTREAM` status fails the encode and the server falls back to CPU.
 
-## Intel Haswell (hasvk + i965)
+## Intel Ivy Bridge and Haswell (hasvk + i965)
 
-Found on an Iris 5100 (Haswell GT3) with Mesa 26.2.4 and `libva-intel-driver`
-(i965) 2.4.5; the iHD driver does not cover Haswell. `gliff-probe gpu`,
-`surfaces` and `roundtrip` pass, and Mesa warns "Haswell Vulkan support is
-incomplete".
+Found on an HD Graphics 4000 (Ivy Bridge Mobile, Mac mini 6,1) and an Iris 5100
+(Haswell GT3) with Mesa `hasvk` and `libva-intel-driver` (i965) 2.4.5; the iHD
+driver does not cover Gen7/Gen7.5. `gliff-probe gpu`, `surfaces`, `roundtrip`
+and `pipeline` pass on both, and Mesa warns that Ivy Bridge / Haswell Vulkan
+support is incomplete.
 
 - **Entrypoint.** `VAEntrypointEncSlice`, rate control CQP | CBR | VBR,
   packed headers 0x1f, maximum 4096x4096.
 - **CBR logs "Unrepairable overflow!" on near-static content.** The i965
   rate control cannot pad the stream with `disable_bit_stuffing` set, so on
   an idle desktop its HRD buffer fills and it prints the line to stderr
-  repeatedly. The encoder therefore uses VBR on Haswell with i965 (`pick_rate_control`),
-  which needs no padding.
+  repeatedly. The encoder therefore uses VBR on Ivy Bridge and Haswell with
+  i965 (`pick_rate_control`), which needs no padding.
 - **VBR needs an initial QP.** Left at the driver's default, VBR was silent
   (0 messages over an extended session at 1920x1080) but visibly softer
-  than CBR. `initial_qp = 18` looked slightly sharper than 22, which was
-  itself sharper than CBR, in a side-by-side on a live session; it costs about
-  10% more bits than 22 on the synthetic stream (974 KB against 866 KB at
-  20 Mbps, 811 KB against 741 KB at 4 Mbps). `min_qp` made no difference to
-  the output. The messages still appear now and then in short sessions (CBR
-  4, VBR with QP 22 1 to 15, with QP 18 0), so the change is for picture
-  quality, not for silence.
-- **Dynamic bitrate changes still need measurement on Haswell.** The driver
-  resets its rate control when its bitrate or buffer changes. Keep the chosen
-  initial QP in those updates: changing it to zero also triggers a reset in
-  i965, rather than omitting the setting. Transient overshoot after congestion
-  cuts has not been measured on this hardware.
+  than CBR. `initial_qp = 16` keeps text sharp from frame 0 while `SlowStart`
+  ramps on both Ivy Bridge (46.8–52.7 dB PSNR on `gliff-probe roundtrip` at
+  `640x360`, `1920x1080` and `2530x1310`) and Haswell. `min_qp` made no
+  difference to the output.
+- **Dynamic bitrate changes reset i965 rate control.** The driver resets its
+  rate control whenever bitrate or buffer parameters change, so rate updates on
+  i965 are debounced to ≥ 10% drift (and applied immediately on ≥ 25%
+  congestion cuts) while always preserving `initial_qp`.
 - **"Unrepairable underflow!" at very low bitrates.** The synthetic
-  `gliff-probe roundtrip --bitrate 500000` stripes make the driver log it in
-  both modes, since it cannot reach the target even at the highest QP. It is
-  noise; the stream still decodes.
+  `gliff-probe roundtrip --bitrate 500000` stripes or the initial `SlowStart`
+  budget make the driver log it in both modes, since it cannot reach the target
+  even at the highest QP. It is noise; the stream still decodes, and the server
+  re-arms static refinement once `SlowStart` lifts the target by ≥ 1.5×.
+
+## Apple Silicon (`libva-v4l2request` / `omarchy-m1-video`)
+
+Found on an Apple M2 Pro (Asahi Linux, `omarchy-m1-video 1.3.r11`, Mesa
+Honeykrisp/Borealis).
+
+- **Decode surfaces must be exported lazily after their first decode.**
+  `libva-v4l2request` finalizes a surface's aligned V4L2 CAPTURE layout (for
+  example `1904x992` → `1920x992` or `2208x1376` → `2240x1376`) on the first
+  decode into that surface. Calling `vaExportSurfaceHandle` eagerly on the whole
+  DPB surface pool right after frame 0 locks the undecoded surfaces to an
+  unaligned layout, causing every subsequent `vaEndPicture` into them to fail
+  with `cannot decode into the already-exported surface layout` (`0x1`) and
+  triggering a continuous `RequestKeyframe` storm. `DecodeStream` therefore
+  exports each surface lazily on first use, after `sync()`.
 
 ## NVIDIA (proprietary driver, Vulkan Video)
 

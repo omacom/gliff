@@ -782,18 +782,30 @@ impl LinkEstimator {
     }
 }
 
+/// Default bitrate ceiling on the software (CPU) tier when `--bitrate` is
+/// not set: avoids growing to 50-80 Mbps on LAN where OpenH264 burns CPU
+/// packing near-lossless QP-12 bitstreams.
+pub const CPU_MAX_BITRATE: u32 = 15_000_000;
+
 /// The shortest time between two rebuilds of the CPU encoder for a rate
 /// change that is not a congestion cut.
+#[allow(dead_code)]
 pub const CPU_REBUILD_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Whether the CPU encoder should be rebuilt for a new target. OpenH264
-/// fixes its rate at creation, so every rebuild sends a keyframe, and a
-/// keyframe at screen-content bitrates blurs fine text. The commanded frame
-/// rate follows the measured encode time and swings by a third from frame
-/// to frame on a busy CPU: rebuilding on every swing made one frame in three
-/// a keyframe. So a cut of a quarter or more (congestion) applies at once,
-/// and otherwise only a move of 10% in bitrate or 25% in frame rate does,
-/// at most once per [`CPU_REBUILD_INTERVAL`].
+/// Whether the CPU encoder should apply a live rate update (`SetOption`).
+/// Congestion cuts (<= 75%) apply immediately; other moves use a 5% deadband
+/// to avoid redundant FFI calls without delaying adaptation.
+pub fn cpu_rate_update_due(current: (u32, u32), wanted: (u32, u32)) -> bool {
+    let ((bitrate, framerate), (new_bitrate, new_framerate)) = (current, wanted);
+    let relative = |a: u32, b: u32| (b as f64 - a as f64).abs() / a.max(1) as f64;
+    if (new_bitrate as f64) <= bitrate as f64 * 0.75 {
+        return true;
+    }
+    relative(bitrate, new_bitrate) >= 0.05 || relative(framerate, new_framerate) >= 0.10
+}
+
+/// Legacy rebuild gate (retained for unit-test coverage of rebuild pacing).
+#[allow(dead_code)]
 pub fn cpu_rebuild_due(current: (u32, u32), wanted: (u32, u32), since_rebuild: Duration) -> bool {
     let ((bitrate, framerate), (new_bitrate, new_framerate)) = (current, wanted);
     let relative = |a: u32, b: u32| (b as f64 - a as f64).abs() / a.max(1) as f64;

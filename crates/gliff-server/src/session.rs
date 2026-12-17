@@ -26,7 +26,7 @@ use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
 use gliff_transport::Framed;
 use gliff_vk::{DmabufPlane, EncodedFrame, Encoder, EncoderSettings, Gpu};
 
-use crate::rate::{cpu_rebuild_due, Ladder, LinkEstimator, RateController};
+use crate::rate::{cpu_rate_update_due, Ladder, LinkEstimator, RateController, CPU_MAX_BITRATE};
 use crate::writer::Writer;
 use hypr_capture::{CaptureConfig, CaptureEvent, CaptureMode, CapturedFrame, Capturer, SizeLimit};
 use hypr_input::{Axis as InAxis, Clipboard, ClipboardEvent, Input, InputCmd, InputConfig};
@@ -284,6 +284,14 @@ where
         refines: MAX_REFINES,
         next_refine_at: Instant::now(),
         recaptured: false,
+        unchanged_streak: 0,
+        idle_capture_at: None,
+        last_change_at: Instant::now(),
+        user_bitrate: cfg.bitrate,
+        gpu_bands: gliff_sw::convert::BandHashes::default(),
+        gpu_hash_enabled: true,
+        gpu_hash_slow_streak: 0,
+        last_refine_bitrate: 0,
         ladder,
         base_stream: stream,
         base_chroma: chroma,
@@ -366,6 +374,24 @@ where
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(session.next_send_at)),
                 if session.pending.is_some() && session.link_has_room() =>
             {
+                ControlFlow::Continue(())
+            }
+            // Idle capture backoff: on a static screen where the compositor
+            // still commits frames, pace checks below Hyprland's 500 ms
+            // share-stop timer until pixels change or user input arrives.
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                session.idle_capture_at.unwrap_or_else(Instant::now),
+            )), if session.idle_capture_at.is_some() && !session.capture_asked =>
+            {
+                session.idle_capture_at = None;
+                ControlFlow::Continue(())
+            }
+            // Prolonged idle hibernation: release the software encoder heap
+            // after 30 s of pixel silence and return pages to the OS.
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(session.hibernate_wake())),
+                if session.can_hibernate() =>
+            {
+                session.maybe_hibernate();
                 ControlFlow::Continue(())
             }
         };
@@ -538,6 +564,22 @@ struct Session {
     next_refine_at: Instant,
     /// The one-shot first-frame recapture has fired.
     recaptured: bool,
+    /// Consecutive captured frames with identical pixels (CPU tier).
+    unchanged_streak: u32,
+    /// When to request the next capture while the screen is static.
+    idle_capture_at: Option<Instant>,
+    /// Last time a changed frame was encoded (governs idle hibernation).
+    last_change_at: Instant,
+    /// Explicit `--bitrate` cap from CLI, if any.
+    user_bitrate: Option<u32>,
+    /// Per-band RGB hashes for linear dmabuf static-frame skipping on GPU tier
+    /// (self-disables if mapping fails or exceeds the UMA latency threshold).
+    gpu_bands: gliff_sw::convert::BandHashes,
+    gpu_hash_enabled: bool,
+    gpu_hash_slow_streak: u8,
+    /// Bitrate target when the last still frame was encoded or refined, so a
+    /// large rate ramp (e.g. SlowStart 3 -> 40 Mbps) re-arms refinement.
+    last_refine_bitrate: u32,
     /// Quality levels the link rate picks from: fps first, then chroma,
     /// then resolution.
     ladder: Ladder,
@@ -568,6 +610,19 @@ const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;
+/// Consecutive identical captures before entering idle capture pacing.
+const IDLE_STREAK_THRESHOLD: u32 = 3;
+/// Idle capture interval: strictly below Hyprland's 500 ms `m_shareStopTimer`
+/// so sharing stays active without `screencast` IPC churn or forced redraws.
+const IDLE_CAPTURE_BACKOFF: Duration = Duration::from_millis(250);
+/// Drop the software encoder heap after this long with zero pixel changes.
+const IDLE_HIBERNATE_AFTER: Duration = Duration::from_secs(30);
+
+enum SendOutcome {
+    Sent(usize),
+    Unchanged,
+    Deferred,
+}
 
 impl Session {
     async fn on_client_msg(&mut self, msg: ClientMsg) -> Result<ControlFlow<()>> {
@@ -592,6 +647,17 @@ impl Session {
                         "rate changed"
                     );
                     self.apply_rate();
+                    // If the bitrate ramped significantly (e.g. SlowStart
+                    // moving 3 -> 40 Mbps) while the screen is still, re-arm
+                    // refinement so the static picture sharpens at the new
+                    // budget instead of staying stuck at the startup quality.
+                    if self.has_still_frame()
+                        && self.last_refine_bitrate > 0
+                        && self.ctl.target() >= self.last_refine_bitrate.saturating_mul(3) / 2
+                    {
+                        self.refines = 0;
+                        self.next_refine_at = now;
+                    }
                 }
                 if self.pending.is_none() && self.link.inflight_bytes() == 0 {
                     self.ctl.note_idle(now);
@@ -625,21 +691,36 @@ impl Session {
                 }
             }
             ClientMsg::RequestKeyframe => {
+                self.wake_capture();
                 self.want_keyframe = true;
                 // A still screen has no capture pending, so answer with the
-                // kept frame instead of waiting for the screen to change.
-                if self.pending.is_none() && self.last_frame.is_some() {
-                    self.refines = 0;
-                    self.next_refine_at = Instant::now();
+                // kept frame instead of waiting for the screen to change. If
+                // the CPU encoder was hibernated (releasing its cached I420),
+                // force a fresh full-damage recapture.
+                if self.pending.is_none() {
+                    if self.has_still_frame() {
+                        self.refines = 0;
+                        self.next_refine_at = Instant::now();
+                    } else {
+                        self.capturer().recapture().ok();
+                        self.capture_asked = true;
+                    }
                 }
             }
-            ClientMsg::Key { keycode, pressed } => self.inject(InputCmd::Key {
-                code: keycode,
-                pressed,
-            }),
-            ClientMsg::PointerMotion { x, y } => self.inject(InputCmd::Motion { x, y }),
+            ClientMsg::Key { keycode, pressed } => {
+                self.wake_capture();
+                self.inject(InputCmd::Key {
+                    code: keycode,
+                    pressed,
+                });
+            }
+            ClientMsg::PointerMotion { x, y } => {
+                self.wake_capture();
+                self.inject(InputCmd::Motion { x, y });
+            }
             ClientMsg::PointerButton { button, pressed } => {
-                self.inject(InputCmd::Button { button, pressed })
+                self.wake_capture();
+                self.inject(InputCmd::Button { button, pressed });
             }
             ClientMsg::PointerAxis {
                 axis,
@@ -647,6 +728,7 @@ impl Session {
                 discrete,
                 stop,
             } => {
+                self.wake_capture();
                 let axis = match axis {
                     gliff_proto::Axis::Vertical => InAxis::Vertical,
                     gliff_proto::Axis::Horizontal => InAxis::Horizontal,
@@ -662,7 +744,10 @@ impl Session {
                 width,
                 height,
                 scale,
-            } => self.resize(width, height, scale).await?,
+            } => {
+                self.wake_capture();
+                self.resize(width, height, scale).await?;
+            }
             ClientMsg::Ping { t } => self.writer.send(
                 ServerMsg::Pong {
                     t,
@@ -925,34 +1010,54 @@ impl Session {
             if let Some(frame) = self.pending.take() {
                 // A frame captured before a resize took effect is stale.
                 if self.matches_output(&frame) {
-                    if self.encode_and_send(&frame, false)?.is_none() {
-                        return Ok(());
+                    match self.encode_and_send(&frame, false, true)? {
+                        SendOutcome::Sent(_) => {
+                            self.unchanged_streak = 0;
+                            self.idle_capture_at = None;
+                            self.last_change_at = now;
+                            // On GPU tier, keep the dmabuf for refinement
+                            // (import-cache hit). On CPU tier, the encoder
+                            // caches the converted I420 frame directly so the
+                            // capture ring slot returns immediately.
+                            if matches!(self.video, VideoTier::Gpu(_)) {
+                                self.last_frame = Some(frame);
+                            } else {
+                                self.last_frame = None;
+                            }
+                            self.refines = 0;
+                            self.next_refine_at = now + REFINE_EVERY;
+                        }
+                        SendOutcome::Unchanged => {
+                            self.unchanged_streak = self.unchanged_streak.saturating_add(1);
+                            if self.unchanged_streak >= IDLE_STREAK_THRESHOLD {
+                                self.idle_capture_at = Some(now + IDLE_CAPTURE_BACKOFF);
+                            }
+                        }
+                        SendOutcome::Deferred => return Ok(()),
                     }
-                    // Keep the frame: an idle link refines the still picture
-                    // toward sharp, and a ladder step re-keyframes it at once.
-                    self.last_frame = Some(frame);
-                    self.refines = 0;
-                    self.next_refine_at = now + REFINE_EVERY;
                 }
             } else if now >= self.next_refine_at && self.refines < MAX_REFINES {
-                if let Some(frame) = self.last_frame.take() {
+                if matches!(self.video, VideoTier::Cpu) {
+                    if self.encoder.has_cached_frame() {
+                        if let Some(bytes) = self.encode_cached_and_send(true)? {
+                            self.finish_refine(now, bytes);
+                        }
+                    }
+                } else if let Some(frame) = self.last_frame.take() {
                     if self.matches_output(&frame) {
                         // Re-encode the same buffer (import-cache hit) so a
                         // frame that arrived soft under a low budget
                         // converges to sharp while nothing changes on screen.
-                        let Some(bytes) = self.encode_and_send(&frame, true)? else {
-                            return Ok(());
-                        };
-                        self.refines += 1;
-                        self.next_refine_at = now + REFINE_EVERY;
-                        if (bytes as f64) < self.refined_done_bytes() {
-                            // Converged: keep the frame for ladder steps,
-                            // stop spending link on it.
-                            self.refines = MAX_REFINES;
-                        } else {
-                            tracing::debug!(bytes, n = self.refines, "refined still frame");
+                        match self.encode_and_send(&frame, true, false)? {
+                            SendOutcome::Sent(bytes) => {
+                                self.finish_refine(now, bytes);
+                                self.last_frame = Some(frame);
+                            }
+                            SendOutcome::Unchanged => {
+                                self.last_frame = Some(frame);
+                            }
+                            SendOutcome::Deferred => return Ok(()),
                         }
-                        self.last_frame = Some(frame);
                     }
                 }
             }
@@ -960,11 +1065,52 @@ impl Session {
         // Keep one capture request outstanding even while blocked: a newer
         // frame replaces `pending` (latest wins), so the frame that finally
         // goes out on a slow link is current, not as old as the stall.
-        if !self.capture_asked {
+        if !self.capture_asked && self.idle_capture_at.is_none() {
             self.capturer().request_frame().ok();
             self.capture_asked = true;
         }
         Ok(())
+    }
+
+    fn finish_refine(&mut self, now: Instant, bytes: usize) {
+        self.refines += 1;
+        self.next_refine_at = now + REFINE_EVERY;
+        if (bytes as f64) < self.refined_done_bytes() {
+            // Converged: keep the frame for ladder steps, stop spending link
+            // on it.
+            self.refines = MAX_REFINES;
+        } else {
+            tracing::debug!(bytes, n = self.refines, "refined still frame");
+        }
+    }
+
+    fn wake_capture(&mut self) {
+        self.unchanged_streak = 0;
+        self.idle_capture_at = None;
+    }
+
+    fn has_still_frame(&self) -> bool {
+        self.last_frame.is_some() || self.encoder.has_cached_frame()
+    }
+
+    fn hibernate_wake(&self) -> Instant {
+        self.last_change_at + IDLE_HIBERNATE_AFTER
+    }
+
+    fn can_hibernate(&self) -> bool {
+        matches!(self.video, VideoTier::Cpu)
+            && self.pending.is_none()
+            && self.refines >= MAX_REFINES
+            && !self.encoder.is_hibernated()
+    }
+
+    fn maybe_hibernate(&mut self) {
+        if self.can_hibernate()
+            && Instant::now() >= self.hibernate_wake()
+            && self.encoder.hibernate()
+        {
+            tracing::info!("hibernated idle CPU encoder to release heap");
+        }
     }
 
     /// Room on the link: no frame in the writer queue and the bytes in
@@ -1009,7 +1155,7 @@ impl Session {
 
     fn can_refine(&self) -> bool {
         self.pending.is_none()
-            && self.last_frame.is_some()
+            && self.has_still_frame()
             && self.refines < MAX_REFINES
             && self.link_has_room()
     }
@@ -1114,9 +1260,17 @@ impl Session {
                 self.want_keyframe = true;
                 self.encode_us = 0.0;
                 // The kept still frame produces the new config's keyframe at
-                // once, even when nothing changes on screen.
+                // once, even when nothing changes on screen. On the CPU tier
+                // `last_frame` is not pinned and replacing the encoder drops
+                // its cached I420, so force a fresh recapture when nothing is
+                // pending.
                 self.refines = 0;
                 self.next_refine_at = Instant::now();
+                if self.pending.is_none() && !self.has_still_frame() {
+                    self.wake_capture();
+                    self.capturer().recapture().ok();
+                    self.capture_asked = true;
+                }
                 Ok(true)
             }
             Err(e) => {
@@ -1174,10 +1328,11 @@ impl Session {
         } else {
             1
         };
-        self.ctl.reconfigure(
+        self.ctl = RateController::new(
             self.stream.0 as u64 * self.stream.1 as u64,
             streams,
             MAX_FPS,
+            self.user_bitrate.or(Some(CPU_MAX_BITRATE)),
         );
         self.settings = encoder_settings(
             self.stream.0,
@@ -1191,33 +1346,84 @@ impl Session {
             &self.settings,
             self.chroma == ChromaMode::Dual420,
         )?;
+        self.last_frame = None;
         self.encode_us = 0.0;
         self.want_keyframe = true;
         self.refines = 0;
         self.next_refine_at = Instant::now();
+        self.last_change_at = Instant::now();
+        self.wake_capture();
         self.send_config();
         Ok(())
     }
 
-    /// Encode `frame` and queue it; returns the coded byte count.
+    /// Encode `frame` and queue it; returns whether a frame went out or was
+    /// skipped as pixel-identical.
     /// `app_limited` marks a send that does not use the capacity we have
     /// (a refinement pass), so it cannot lower the rate estimate.
     fn encode_and_send(
         &mut self,
         frame: &CapturedFrame,
         app_limited: bool,
-    ) -> Result<Option<usize>> {
+        skip_if_unchanged: bool,
+    ) -> Result<SendOutcome> {
         // A resize can make GBM allocation fail after GPU encoding has
         // already succeeded. Switch tiers before importing the shm frame.
         if frame.buffer.is_shm() && matches!(self.video, VideoTier::Gpu(_)) {
             tracing::warn!("capture fell back to wl_shm; falling back to the CPU pipeline");
             self.fall_back_to_cpu()?;
         }
-        let (width, height) = self.stream;
+        // On UMA GPUs with linear capture dmabufs (modifier == 0), hash pixel
+        // bands before dispatching Vulkan compute + VA-API encode so a static
+        // headless screen skips GPU work and network traffic too. Auto-disables
+        // if mapping fails or is too slow (e.g. PCIe readback on discrete GPUs).
+        if matches!(self.video, VideoTier::Gpu(_))
+            && self.gpu_hash_enabled
+            && !app_limited
+            && !frame.buffer.is_shm()
+            && frame.buffer.info.modifier == 0
+        {
+            let w = frame.buffer.info.width as usize & !1;
+            let h = frame.buffer.info.height as usize & !1;
+            match frame.buffer.with_mapped(|mapped, stride| {
+                // Time only the CPU scan, not `gbm_bo_map`'s GPU fence wait.
+                let ht0 = Instant::now();
+                let changed = self
+                    .gpu_bands
+                    .diff_and_update(mapped, stride as usize, w, h);
+                (changed, ht0.elapsed())
+            }) {
+                Ok((changed, hash_dur)) => {
+                    if self.frame_id > 2 && hash_dur > Duration::from_millis(12) {
+                        self.gpu_hash_slow_streak = self.gpu_hash_slow_streak.saturating_add(1);
+                        if self.gpu_hash_slow_streak >= 3 {
+                            tracing::debug!(
+                                hash_us = hash_dur.as_micros(),
+                                "disabling GPU linear-dmabuf idle hash (slow scan)"
+                            );
+                            self.gpu_hash_enabled = false;
+                        }
+                    } else {
+                        self.gpu_hash_slow_streak = 0;
+                    }
+                    if skip_if_unchanged && !self.want_keyframe && self.frame_id > 0 && !changed {
+                        return Ok(SendOutcome::Unchanged);
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "disabling GPU linear-dmabuf idle hash (map failed)");
+                    self.gpu_hash_enabled = false;
+                }
+            }
+        }
         let key = std::mem::take(&mut self.want_keyframe);
         let t0 = Instant::now();
-        let encoded = match self.encoder.encode(frame, self.stream, key) {
-            Ok(e) => e,
+        let encoded = match self
+            .encoder
+            .encode(frame, self.stream, key, skip_if_unchanged)
+        {
+            Ok(Some(e)) => e,
+            Ok(None) => return Ok(SendOutcome::Unchanged),
             Err(e) if matches!(self.video, VideoTier::Gpu(_)) && !self.gpu_encoded => {
                 tracing::warn!(error = %format!("{e:#}"), "the first GPU encode failed; falling back to the CPU pipeline");
                 self.fall_back_to_cpu()?;
@@ -1231,11 +1437,31 @@ impl Session {
                 self.encode_us = 0.0;
                 self.capturer().use_shm()?;
                 self.capture_asked = true;
-                return Ok(None);
+                return Ok(SendOutcome::Deferred);
             }
             Err(e) => return Err(e),
         };
+        Ok(SendOutcome::Sent(self.queue_encoded(
+            encoded,
+            t0,
+            app_limited,
+        )))
+    }
+
+    /// Re-encode the software encoder's cached I420 frame (for still-picture
+    /// refinement or idle `RequestKeyframe`).
+    fn encode_cached_and_send(&mut self, app_limited: bool) -> Result<Option<usize>> {
+        let key = std::mem::take(&mut self.want_keyframe);
+        let t0 = Instant::now();
+        let Some(encoded) = self.encoder.encode_cached(key)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.queue_encoded(encoded, t0, app_limited)))
+    }
+
+    fn queue_encoded(&mut self, encoded: EncodedFrame, t0: Instant, app_limited: bool) -> usize {
         self.gpu_encoded = true;
+        let (width, height) = self.stream;
         let enc_us = t0.elapsed().as_micros();
         let aux = encoded.aux.unwrap_or_default();
         let msg = ServerMsg::VideoFrame {
@@ -1279,9 +1505,10 @@ impl Session {
         // after this encode, so resuming never sends a burst.
         let interval = self.frame_interval();
         self.next_send_at = (self.next_send_at + interval).max(t0 + interval);
+        self.last_refine_bitrate = self.ctl.target();
         self.blocked_noted = false;
         self.frame_id += 1;
-        Ok(Some(total))
+        total
     }
 }
 
@@ -1392,12 +1619,11 @@ impl VideoStart {
             );
         }
         let streams = if chroma == ChromaMode::Dual420 { 2 } else { 1 };
-        let ctl = RateController::new(
-            stream.0 as u64 * stream.1 as u64,
-            streams,
-            MAX_FPS,
-            cfg.bitrate,
-        );
+        let cap = match video {
+            VideoTier::Cpu => cfg.bitrate.or(Some(CPU_MAX_BITRATE)),
+            VideoTier::Gpu(_) => cfg.bitrate,
+        };
+        let ctl = RateController::new(stream.0 as u64 * stream.1 as u64, streams, MAX_FPS, cap);
         let settings = encoder_settings(
             stream.0,
             stream.1,
@@ -1446,36 +1672,62 @@ impl VideoEncoder {
 
     /// Change the CBR target, the frame rate it is spread over, and (GPU
     /// only) the rate-control buffer window, from the next frame on. The
-    /// CPU encoder has no VBV knob; OpenH264 manages its own buffer. It
-    /// also cannot change its rate live — every change re-creates the
-    /// encoders and costs a keyframe — so `cpu_rebuild_due` paces the
-    /// rebuilds: a congestion cut at once, other moves only when large and
-    /// at most every two seconds.
+    /// CPU encoder applies rate changes live via OpenH264 `SetOption` without
+    /// rebuilding or emitting an IDR.
     fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32) {
         match self {
             Self::Gpu(enc) => enc.set_rate(bitrate, framerate, vbv_ms),
             Self::Cpu(enc) => {
                 let s = enc.settings();
-                if cpu_rebuild_due(
-                    (s.bitrate, s.framerate),
-                    (bitrate, framerate),
-                    enc.rebuilt_at().elapsed(),
-                ) {
+                if cpu_rate_update_due((s.bitrate, s.framerate), (bitrate, framerate)) {
                     enc.set_rate(bitrate, framerate);
                 }
             }
         }
     }
 
+    fn has_cached_frame(&self) -> bool {
+        match self {
+            Self::Gpu(_) => false,
+            Self::Cpu(enc) => enc.has_cached_frame(),
+        }
+    }
+
+    fn is_hibernated(&self) -> bool {
+        match self {
+            Self::Gpu(_) => false,
+            Self::Cpu(enc) => enc.is_hibernated(),
+        }
+    }
+
+    fn hibernate(&mut self) -> bool {
+        match self {
+            Self::Gpu(_) => false,
+            Self::Cpu(enc) => enc.hibernate(),
+        }
+    }
+
+    fn encode_cached(&mut self, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
+        match self {
+            Self::Gpu(_) => Ok(None),
+            Self::Cpu(enc) => Ok(enc.encode_cached(force_keyframe)?.map(|f| EncodedFrame {
+                main: f.main,
+                aux: f.aux,
+                keyframe: f.keyframe,
+            })),
+        }
+    }
+
     /// Encode a captured frame at `stream` size: the GPU imports the dmabuf
-    /// and scales in its split shader; the CPU maps the buffer and scales
-    /// the pixels before converting.
+    /// and scales in its split shader; the CPU hashes and converts directly
+    /// from the mapped buffer (skipping unchanged frames when requested).
     fn encode(
         &mut self,
         frame: &CapturedFrame,
         stream: (u32, u32),
         force_keyframe: bool,
-    ) -> Result<EncodedFrame> {
+        skip_if_unchanged: bool,
+    ) -> Result<Option<EncodedFrame>> {
         match self {
             Self::Gpu(enc) => {
                 anyhow::ensure!(
@@ -1500,38 +1752,58 @@ impl VideoEncoder {
                 // when the ring is reallocated (resize), so old imports are
                 // never reused.
                 let buffer_key = (frame.buffer.generation << 32) | frame.buffer.index as u64;
-                Ok(enc.encode_dmabuf_transformed(
+                Ok(Some(enc.encode_dmabuf_transformed(
                     buffer_key,
                     &plane,
                     frame.transform,
                     force_keyframe,
-                )?)
+                )?))
             }
             Self::Cpu(enc) => {
-                let t0 = Instant::now();
-                let image = frame.read_bgra()?;
-                tracing::debug!(
-                    read_us = t0.elapsed().as_micros(),
-                    "read the captured frame"
-                );
                 let (w, h) = (stream.0 as usize, stream.1 as usize);
-                let pixels = if (image.width, image.height) == (w, h) {
-                    image.pixels
+                // Fast zero-copy path: no transform and no downscale. Hash and
+                // convert directly from the mapped GBM dmabuf into the
+                // encoder's persistent I420 planes without allocating a packed
+                // BGRA copy.
+                let encoded = if frame.transform == 0 && frame.extent() == stream {
+                    let swap_rb = !matches!(
+                        drm_fourcc::DrmFourcc::try_from(frame.buffer.info.fourcc),
+                        Ok(drm_fourcc::DrmFourcc::Xrgb8888 | drm_fourcc::DrmFourcc::Argb8888)
+                    );
+                    frame.buffer.with_mapped(|mapped, stride| {
+                        enc.encode_strided(
+                            mapped,
+                            stride as usize,
+                            swap_rb,
+                            force_keyframe,
+                            skip_if_unchanged,
+                        )
+                    })??
                 } else {
-                    gliff_proto::color::downscale_bgra(
-                        &image.pixels,
-                        image.width,
-                        image.height,
-                        w,
-                        h,
-                    )
+                    let t0 = Instant::now();
+                    let image = frame.read_bgra()?;
+                    tracing::debug!(
+                        read_us = t0.elapsed().as_micros(),
+                        "read the captured frame"
+                    );
+                    let pixels = if (image.width, image.height) == (w, h) {
+                        image.pixels
+                    } else {
+                        gliff_proto::color::downscale_bgra(
+                            &image.pixels,
+                            image.width,
+                            image.height,
+                            w,
+                            h,
+                        )
+                    };
+                    enc.encode_strided(&pixels, w * 4, false, force_keyframe, skip_if_unchanged)?
                 };
-                let f = enc.encode_bgra(&pixels, force_keyframe)?;
-                Ok(EncodedFrame {
+                Ok(encoded.map(|f| EncodedFrame {
                     main: f.main,
                     aux: f.aux,
                     keyframe: f.keyframe,
-                })
+                }))
             }
         }
     }
@@ -1938,9 +2210,10 @@ fn capture_config(
     cc.shm_fallback = allow_shm;
     cc.mode = capture;
     cc.cursor = true;
-    // One extra ring slot: the session pins the last sent frame for
-    // still-picture refinement.
-    cc.buffers = 4;
+    // GPU tier pins one slot for still-picture refinement (4 slots total).
+    // CPU tier (`allow_shm`) caches its converted I420 inside the encoder and
+    // releases capture slots immediately, so 2 slots suffice (halving GEM RAM).
+    cc.buffers = if allow_shm { 2 } else { 4 };
     // The capture thread follows the output's size on its own, so it
     // enforces the headless cap too, in case something other than this
     // session resizes the output.

@@ -14,12 +14,53 @@ use openh264::encoder::{
 };
 use openh264::formats::YUVSource;
 use openh264::{OpenH264API, Timestamp};
-use openh264_sys2::{ENCODER_OPTION_TRACE_LEVEL, WELS_LOG_QUIET};
+use openh264_sys2::{
+    SBitrateInfo, ENCODER_OPTION_BITRATE, ENCODER_OPTION_FRAME_RATE, ENCODER_OPTION_MAX_BITRATE,
+    ENCODER_OPTION_TRACE_LEVEL, SPATIAL_LAYER_0, WELS_LOG_QUIET,
+};
 use std::sync::{Arc, Mutex};
 
 pub mod convert;
 
-use convert::I420;
+use convert::{BandHashes, I420};
+
+/// Tune the C allocator so multi-megabyte buffers (like OpenH264 encoder state)
+/// are served via `mmap` and returned to the OS immediately on `free`, instead
+/// of staying pinned in glibc's `brk` heap. No-op outside Linux glibc.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // `M_MMAP_THRESHOLD` from `<malloc.h>` is `-3`. Fixing it disables
+        // glibc's dynamic threshold growth (which otherwise climbs to 32 MiB
+        // after large frees and keeps encoder buffers trapped in `[heap]`).
+        const M_MMAP_THRESHOLD: i32 = -3;
+        const THRESHOLD_BYTES: i32 = 1024 * 1024;
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        // SAFETY: `mallopt` is a standard glibc process-wide allocator knob
+        // called at startup with valid constant arguments.
+        unsafe {
+            let _ = mallopt(M_MMAP_THRESHOLD, THRESHOLD_BYTES);
+        }
+    }
+}
+
+/// Ask glibc to release free top-of-heap pages back to the OS after dropping a
+/// large software encoder. No-op outside Linux glibc.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and only releases
+        // unused allocator pages to the kernel.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -242,12 +283,26 @@ impl YUVSource for I420 {
 
 /// Server side: one encoder object per session, like `gliff_vk::Encoder`.
 pub struct Encoder {
-    main: H264Encoder,
+    main: Option<H264Encoder>,
     aux: Option<H264Encoder>,
+    dual: bool,
     settings: EncoderSettings,
+    /// Number of frames encoded by the currently live OpenH264 instance(s).
+    /// Zero before the first encode (OpenH264 initializes lazily on frame 0)
+    /// and reset to zero on hibernate/rebuild.
     frames: u64,
+    /// Monotonic timestamp (ms) fed to OpenH264 so live framerate changes never
+    /// move timestamps backwards.
+    ts_ms: u64,
     /// When the encoders were last created; every creation costs a keyframe.
     rebuilt_at: std::time::Instant,
+    /// Reusable I420 planes for single- and dual-stream encoding, also used for
+    /// still-picture refinement and idle keyframes without pinning a capture
+    /// ring buffer.
+    i420_main: Option<I420>,
+    i420_aux: Option<I420>,
+    /// Per-band RGB hashes for static-frame skipping and dirty-band conversion.
+    bands: BandHashes,
 }
 
 impl Encoder {
@@ -258,11 +313,16 @@ impl Encoder {
         let main = new_h264_encoder(&settings)?;
         let aux = dual.then(|| new_h264_encoder(&settings)).transpose()?;
         Ok(Self {
-            main,
+            main: Some(main),
             aux,
+            dual,
             settings,
             frames: 0,
+            ts_ms: 0,
             rebuilt_at: std::time::Instant::now(),
+            i420_main: None,
+            i420_aux: None,
+            bands: BandHashes::default(),
         })
     }
 
@@ -275,72 +335,316 @@ impl Encoder {
         self.rebuilt_at
     }
 
+    /// True if a previously converted I420 frame is cached for refinement or
+    /// idle keyframe generation.
+    pub fn has_cached_frame(&self) -> bool {
+        self.i420_main.is_some() && (!self.dual || self.i420_aux.is_some())
+    }
+
+    /// True while the underlying OpenH264 encoder(s) are dropped to save RAM
+    /// during prolonged idle silence.
+    pub fn is_hibernated(&self) -> bool {
+        self.main.is_none()
+    }
+
+    /// Release OpenH264 encoder memory during prolonged idle periods and trim
+    /// glibc's heap. The cached I420 frame and band hashes are kept so waking
+    /// on the next change or `RequestKeyframe` is transparent.
+    pub fn hibernate(&mut self) -> bool {
+        if self.main.is_none() {
+            return false;
+        }
+        self.main = None;
+        self.aux = None;
+        self.frames = 0;
+        trim_heap();
+        true
+    }
+
+    /// Ensure the underlying OpenH264 encoder(s) exist before encoding.
+    /// Returns `true` if the encoder just woke from hibernation (forcing an IDR).
+    fn ensure_awake(&mut self) -> Result<bool> {
+        if self.main.is_some() {
+            return Ok(false);
+        }
+        self.main = Some(new_h264_encoder(&self.settings)?);
+        self.aux = self
+            .dual
+            .then(|| new_h264_encoder(&self.settings))
+            .transpose()?;
+        self.frames = 0;
+        self.rebuilt_at = std::time::Instant::now();
+        Ok(true)
+    }
+
     /// Change the target bitrate of both streams from the next frame on.
-    /// OpenH264 fixes the target at initialization, so the encoders are
-    /// rebuilt; the fresh IDR also carries the parameter sets in-band.
     pub fn set_bitrate(&mut self, bitrate: u32) {
         self.set_rate(bitrate, self.settings.framerate);
     }
 
-    /// Change the target bitrate and the frame rate it is spread over, so
-    /// the per-frame budget matches the frames that really leave.
+    /// Change the target bitrate and the frame rate it is spread over live via
+    /// OpenH264 `SetOption`, avoiding encoder rebuilds and IDR bursts. Falls
+    /// back to rebuilding only if `SetOption` fails.
     pub fn set_rate(&mut self, bitrate: u32, framerate: u32) {
-        if (bitrate, framerate) == (self.settings.bitrate, self.settings.framerate) {
+        let framerate = framerate.max(1);
+        let old_bitrate = self.settings.bitrate;
+        let old_framerate = self.settings.framerate;
+        if (bitrate, framerate) == (old_bitrate, old_framerate) {
             return;
         }
         self.settings.bitrate = bitrate;
-        self.settings.framerate = framerate.max(1);
-        match Self::new(self.settings.clone(), self.aux.is_some()) {
-            Ok(fresh) => {
-                self.main = fresh.main;
-                self.aux = fresh.aux;
-                self.rebuilt_at = fresh.rebuilt_at;
-            }
-            Err(e) => tracing::warn!(error = %e, bitrate, "could not re-create the encoder"),
+        self.settings.framerate = framerate;
+
+        // Hibernated: the new settings will take effect when waking.
+        if self.main.is_none() {
+            return;
         }
+
+        // OpenH264 initializes lazily on the first `encode_at()`; calling
+        // `SetOption` for bitrate/fps before frame 0 returns `cmInitExpected`.
+        // Re-creating the uninitialized wrapper costs ~0 bytes and 0 threads.
+        if self.frames == 0 {
+            self.rebuild_encoders();
+            return;
+        }
+
+        let main_ok = self.main.as_mut().is_some_and(|enc| {
+            apply_live_rate(enc, old_bitrate, bitrate, old_framerate, framerate)
+        });
+        let aux_ok = match &mut self.aux {
+            Some(enc) => apply_live_rate(enc, old_bitrate, bitrate, old_framerate, framerate),
+            None => true,
+        };
+        if !(main_ok && aux_ok) {
+            tracing::warn!(
+                bitrate,
+                framerate,
+                "live OpenH264 SetOption failed; rebuilding encoder"
+            );
+            self.rebuild_encoders();
+        }
+    }
+
+    fn rebuild_encoders(&mut self) {
+        // Drop old instances first so peak RAM never holds two live encoders.
+        self.main = None;
+        self.aux = None;
+        self.frames = 0;
+        match (
+            new_h264_encoder(&self.settings),
+            self.dual
+                .then(|| new_h264_encoder(&self.settings))
+                .transpose(),
+        ) {
+            (Ok(main), Ok(aux)) => {
+                self.main = Some(main);
+                self.aux = aux;
+                self.rebuilt_at = std::time::Instant::now();
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(error = %e, bitrate = self.settings.bitrate, "could not re-create the encoder");
+            }
+        }
+        trim_heap();
     }
 
     /// Encode packed BGRA pixels of exactly `settings` size, tightly packed.
     pub fn encode_bgra(&mut self, bgra: &[u8], force_keyframe: bool) -> Result<EncodedFrame> {
+        let stride = self.settings.width as usize * 4;
+        self.encode_strided(bgra, stride, false, force_keyframe, false)?
+            .ok_or_else(|| Error::Unsupported("encode_bgra unexpectedly skipped".into()))
+    }
+
+    /// Encode strided 32-bit RGB pixels (`swap_rb` for RGBA/RGBX) straight into
+    /// reusable I420 planes without intermediate full-frame BGRA copies.
+    ///
+    /// When `skip_if_unchanged` is true and no pixel band changed since the
+    /// last encoded frame (and no keyframe is forced), returns `Ok(None)` with
+    /// zero conversion and zero OpenH264 work.
+    pub fn encode_strided(
+        &mut self,
+        src: &[u8],
+        stride: usize,
+        swap_rb: bool,
+        force_keyframe: bool,
+        skip_if_unchanged: bool,
+    ) -> Result<Option<EncodedFrame>> {
         let (w, h) = (self.settings.width as usize, self.settings.height as usize);
-        let (main_i420, aux_i420) = if self.aux.is_some() {
-            let (m, a) = convert::split_yuv444(&convert::bgra_to_yuv444(bgra, w * 4, w, h));
-            (m, Some(a))
+        let any_dirty = self.bands.diff_and_update(src, stride, w, h);
+        let have_cached = self.has_cached_frame();
+        if skip_if_unchanged && !force_keyframe && !any_dirty && have_cached {
+            return Ok(None);
+        }
+
+        if self.dual {
+            if any_dirty || !have_cached {
+                let yuv = convert::bgra_to_yuv444_fmt(src, stride, w, h, swap_rb);
+                let (m, a) = convert::split_yuv444(&yuv);
+                self.i420_main = Some(m);
+                self.i420_aux = Some(a);
+            }
         } else {
-            (convert::bgra_to_i420(bgra, w * 4, w, h), None)
-        };
-        let ts = Timestamp::from_millis(self.frames * 1000 / self.settings.framerate.max(1) as u64);
-        self.frames += 1;
-        if force_keyframe {
-            self.main.force_intra_frame();
-            if let Some(a) = &mut self.aux {
-                a.force_intra_frame();
+            let need_full = !have_cached
+                || self
+                    .i420_main
+                    .as_ref()
+                    .is_none_or(|b| b.width != w || b.height != h);
+            let dst = self.i420_main.get_or_insert_with(|| I420::new(w, h));
+            if need_full {
+                convert::bgra_to_i420_into(src, stride, w, h, swap_rb, None, dst);
+            } else if any_dirty {
+                convert::bgra_to_i420_into(
+                    src,
+                    stride,
+                    w,
+                    h,
+                    swap_rb,
+                    Some(self.bands.dirty_bands()),
+                    dst,
+                );
             }
         }
-        let (main, keyframe) = encode_i420(&mut self.main, &main_i420, ts)?;
-        let aux = match (&mut self.aux, &aux_i420) {
-            (Some(enc), Some(i420)) => Some(encode_i420(enc, i420, ts)?.0),
+
+        self.encode_cached(force_keyframe)
+    }
+
+    /// Re-encode the cached I420 frame (for still-picture refinement or an idle
+    /// `RequestKeyframe`) without touching capture buffers or re-converting.
+    pub fn encode_cached(&mut self, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
+        if !self.has_cached_frame() {
+            return Ok(None);
+        }
+        let woke = self.ensure_awake()?;
+        let step_ms = (1000 / self.settings.framerate.max(1) as u64).max(1);
+        if self.frames > 0 {
+            self.ts_ms = self.ts_ms.saturating_add(step_ms);
+        }
+        let ts = Timestamp::from_millis(self.ts_ms);
+        let force = force_keyframe || woke;
+
+        let main_enc = self
+            .main
+            .as_mut()
+            .ok_or_else(|| Error::Unsupported("encoder unavailable".into()))?;
+        if force {
+            main_enc.force_intra_frame();
+        }
+        let main_i420 = self.i420_main.as_ref().expect("checked above");
+        let (main, keyframe) = encode_i420(main_enc, main_i420, ts)?;
+        let aux = match (&mut self.aux, &self.i420_aux) {
+            (Some(enc), Some(i420)) => {
+                if force {
+                    enc.force_intra_frame();
+                }
+                Some(encode_i420(enc, i420, ts)?.0)
+            }
             _ => None,
         };
-        Ok(EncodedFrame {
+        self.frames += 1;
+        Ok(Some(EncodedFrame {
             main,
             aux,
             keyframe,
-        })
+        }))
     }
+}
+
+/// Apply live bitrate and framerate updates to an initialized OpenH264 encoder
+/// via `SetOption` without rebuilding or forcing an IDR.
+fn apply_live_rate(
+    encoder: &mut H264Encoder,
+    old_bitrate: u32,
+    new_bitrate: u32,
+    old_fps: u32,
+    new_fps: u32,
+) -> bool {
+    // SAFETY: `encoder` is initialized (`frames > 0`); `raw_api()` borrows the
+    // live OpenH264 codec handle for the duration of these `SetOption` calls.
+    let raw = unsafe { encoder.raw_api() };
+    let set_opt_bitrate = |opt: openh264_sys2::ENCODER_OPTION, bps: u32| -> bool {
+        let mut info = SBitrateInfo {
+            iLayer: SPATIAL_LAYER_0,
+            iBitrate: bps.min(i32::MAX as u32) as i32,
+        };
+        // SAFETY: `encoder` is initialized (`frames > 0`) and `info` has the
+        // exact `SBitrateInfo` layout expected by OpenH264's `SetOption`.
+        let rc = unsafe { raw.set_option(opt, (&raw mut info).cast()) };
+        rc == 0
+    };
+
+    if new_bitrate != old_bitrate {
+        let new_max = max_bitrate_for(new_bitrate);
+        // OpenH264 rejects `BITRATE > MAX_BITRATE` (and mutates state before
+        // returning error 1), so raise MAX before BITRATE and lower BITRATE
+        // before MAX.
+        let order = if new_bitrate > old_bitrate {
+            [
+                (ENCODER_OPTION_MAX_BITRATE, new_max),
+                (ENCODER_OPTION_BITRATE, new_bitrate),
+            ]
+        } else {
+            [
+                (ENCODER_OPTION_BITRATE, new_bitrate),
+                (ENCODER_OPTION_MAX_BITRATE, new_max),
+            ]
+        };
+        if !order
+            .into_iter()
+            .all(|(opt, bps)| set_opt_bitrate(opt, bps))
+        {
+            return false;
+        }
+    }
+
+    if new_fps != old_fps {
+        let mut fps = new_fps.max(1) as f32;
+        // SAFETY: `encoder` is initialized and `ENCODER_OPTION_FRAME_RATE`
+        // reads a single `f32` frame rate in Hz.
+        let rc = unsafe { raw.set_option(ENCODER_OPTION_FRAME_RATE, (&raw mut fps).cast()) };
+        if rc != 0 {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Headroom above target bitrate for OpenH264's `iMaxBitrate` (1.25x target).
+fn max_bitrate_for(bitrate: u32) -> u32 {
+    (bitrate as u64 * 5 / 4)
+        .max(bitrate as u64)
+        .min(i32::MAX as u64) as u32
 }
 
 /// OpenH264 stops at four encoder threads.
 const MAX_ENCODER_THREADS: u16 = 4;
 
 /// A slice size the encoder rarely reaches, so slicing follows the thread
-/// count rather than the byte count.
+/// count rather than the byte count when running multi-threaded.
 const MAX_SLICE_BYTES: u32 = 1 << 20;
 
+/// Pick OpenH264 thread count for the host CPU.
+///
+/// Multi-slice OpenH264 allocates ~125-130 MB of extra per-thread slice state
+/// at QHD/2530x1310 with almost no wall-time speedup on 2-core hosts, so hosts
+/// with <= 4 logical CPUs run 1 thread (`SM_SINGLE_SLICE`, saving ~133 MB).
+/// Override with `GLIFF_SW_THREADS=1..4`.
 fn encoder_threads() -> u16 {
-    std::thread::available_parallelism()
-        .map(|n| n.get().min(MAX_ENCODER_THREADS as usize) as u16)
-        .unwrap_or(1)
+    if let Ok(val) = std::env::var("GLIFF_SW_THREADS") {
+        if let Ok(n) = val.parse::<u16>() {
+            return n.clamp(1, MAX_ENCODER_THREADS);
+        }
+    }
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if logical <= 4 {
+        1
+    } else if logical <= 8 {
+        2
+    } else {
+        MAX_ENCODER_THREADS
+    }
 }
 
 fn new_h264_encoder(settings: &EncoderSettings) -> Result<H264Encoder> {
@@ -364,12 +668,13 @@ fn new_h264_encoder(settings: &EncoderSettings) -> Result<H264Encoder> {
     }
     // Baseline profile: OpenH264's decoder skips its one-picture reorder
     // buffer only for Baseline streams, so they display with no delay.
-    // OpenH264 encodes a picture on several threads only when it may cut
-    // it into slices; a size limit turns that on.
-    let config = EncoderConfig::new()
+    // Only set `max_slice_len` when running > 1 thread: leaving it unset for
+    // single-thread selects `SM_SINGLE_SLICE`, avoiding an extra ~7.6 MB
+    // bitstream buffer allocation and keeping per-MB QP control active.
+    let threads = encoder_threads();
+    let mut config = EncoderConfig::new()
         .debug(false)
-        .num_threads(encoder_threads())
-        .max_slice_len(MAX_SLICE_BYTES)
+        .num_threads(threads)
         .usage_type(UsageType::ScreenContentRealTime)
         .rate_control_mode(RateControlMode::Bitrate)
         // Left unset, the range becomes 26..=35 for screen content, and QP 26
@@ -380,6 +685,9 @@ fn new_h264_encoder(settings: &EncoderSettings) -> Result<H264Encoder> {
         .skip_frames(false)
         .profile(Profile::Baseline)
         .vui(VuiConfig::bt709());
+    if threads > 1 {
+        config = config.max_slice_len(MAX_SLICE_BYTES);
+    }
     let mut encoder = H264Encoder::with_api_config(OpenH264API::from_source(), config)?;
     // Quiet: in `--stdio` mode nothing may write to the wire by accident.
     // `debug(false)` only takes effect after the codec initializes on the
@@ -820,27 +1128,82 @@ mod tests {
     }
 
     #[test]
-    fn set_bitrate_keeps_the_stream_decodable() {
+    fn set_bitrate_keeps_the_stream_decodable_without_forcing_idr() {
         let settings = EncoderSettings {
             width: 320,
             height: 240,
             bitrate: 8_000_000,
-            framerate: 60,
+            framerate: 30,
         };
         let mut encoder = Encoder::new(settings, false).expect("encoder");
         let mut decoder = Decoder::new(false, 320, 240).expect("decoder");
         let mut decoded = 0;
-        for i in 0..6 {
-            if i == 3 {
-                encoder.set_bitrate(2_000_000);
+        for i in 0..8 {
+            if i == 2 {
+                // Lower bitrate + change fps live (no rebuild / no IDR).
+                encoder.set_rate(2_000_000, 15);
+            } else if i == 5 {
+                // Raise bitrate + change fps live (MAX before BITRATE).
+                encoder.set_rate(10_000_000, 30);
             }
             let src = synthetic_bgra(320, 240, i);
             let packet = encoder.encode_bgra(&src, false).expect("encode");
+            if i == 2 || i == 5 {
+                assert!(
+                    !packet.keyframe,
+                    "live set_rate at frame {i} should emit a P-frame, not an IDR"
+                );
+            }
             if decoder.decode(&packet.main, &[]).expect("decode").is_some() {
                 decoded += 1;
             }
         }
-        assert!(decoded >= 5, "decoded only {decoded}/6 frames");
+        assert!(decoded >= 7, "decoded only {decoded}/8 frames");
+    }
+
+    #[test]
+    fn static_frames_are_skipped_and_hibernate_wakes_with_keyframe() {
+        let settings = EncoderSettings {
+            width: 320,
+            height: 240,
+            bitrate: 4_000_000,
+            framerate: 30,
+        };
+        let mut encoder = Encoder::new(settings, false).expect("encoder");
+        let mut decoder = Decoder::new(false, 320, 240).expect("decoder");
+        let src = synthetic_bgra(320, 240, 0);
+        let first = encoder
+            .encode_strided(&src, 320 * 4, false, false, true)
+            .expect("first")
+            .expect("frame 0 encodes");
+        assert!(first.keyframe);
+        assert!(decoder.decode(&first.main, &[]).unwrap().is_some());
+
+        // Identical frame is skipped without encoding.
+        let skipped = encoder
+            .encode_strided(&src, 320 * 4, false, false, true)
+            .expect("skip");
+        assert!(skipped.is_none());
+
+        // Cached refine still works without re-reading BGRA.
+        let refined = encoder
+            .encode_cached(false)
+            .expect("refine")
+            .expect("cached frame");
+        assert!(!refined.keyframe);
+        assert!(decoder.decode(&refined.main, &[]).unwrap().is_some());
+
+        // Hibernate drops the encoder and wakes cleanly with a keyframe.
+        assert!(encoder.hibernate());
+        assert!(encoder.is_hibernated());
+        let src2 = synthetic_bgra(320, 240, 1);
+        let woken = encoder
+            .encode_strided(&src2, 320 * 4, false, false, true)
+            .expect("wake")
+            .expect("changed frame wakes encoder");
+        assert!(woken.keyframe);
+        assert!(!encoder.is_hibernated());
+        assert!(decoder.decode(&woken.main, &[]).unwrap().is_some());
     }
 
     #[test]

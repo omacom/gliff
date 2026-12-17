@@ -601,8 +601,11 @@ impl Decoder {
             dec.wait(i)?;
         }
         let t_wait = t0.elapsed() - t_main - t_aux;
-        let main_img = &self.main.images[main_idx];
-        let aux_img = self.aux.as_ref().zip(aux_idx).map(|(d, i)| &d.images[i]);
+        let main_img = self.main.image(main_idx)?;
+        let aux_img = match (&mut self.aux, aux_idx) {
+            (Some(dec), Some(i)) => Some(dec.image(i)?),
+            _ => None,
+        };
         let (dst, _) = &self.outputs[idx];
         let (recombine, w, h, zoom) = (&self.recombine, self.width, self.height, self.zoom);
         // The shader fetches the whole stream size from both pictures, aux
@@ -642,7 +645,12 @@ impl Decoder {
 struct DecodeStream {
     gpu: Arc<Gpu>,
     dec: H264Decoder,
-    images: Vec<Image>,
+    /// Imported Vulkan images, populated lazily per surface index only after
+    /// that surface has been decoded into and synced. Exporting an undecoded
+    /// surface breaks VA-API drivers such as `libva-v4l2request` that finalize
+    /// a surface's aligned CAPTURE layout on its first decode and reject later
+    /// decodes into an already-exported layout.
+    images: Vec<Option<Image>>,
     generation: u64,
 }
 
@@ -660,12 +668,9 @@ impl DecodeStream {
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<usize>> {
         let idx = self.dec.decode(access_unit)?;
         if self.dec.generation() != self.generation {
-            self.images = self
-                .dec
-                .surfaces()
-                .iter()
-                .map(|s| import_decoded(&self.gpu, &s.export()?))
-                .collect::<Result<Vec<_>>>()?;
+            self.images = std::iter::repeat_with(|| None)
+                .take(self.dec.surfaces().len())
+                .collect();
             self.generation = self.dec.generation();
         }
         Ok(idx)
@@ -675,8 +680,24 @@ impl DecodeStream {
         Ok(self.dec.surfaces()[idx].sync()?)
     }
 
+    /// Return the imported Vulkan image for a surface that has finished
+    /// decoding, exporting and importing it on first use.
+    fn image(&mut self, idx: usize) -> Result<&Image> {
+        if self.images[idx].is_none() {
+            let desc = self.dec.surfaces()[idx].export()?;
+            self.images[idx] = Some(import_decoded(&self.gpu, &desc)?);
+        }
+        Ok(self.images[idx].as_ref().expect("populated above"))
+    }
+
     fn last_image(&self) -> Option<&Image> {
-        self.dec.last_output().and_then(|i| self.images.get(i))
+        if self.dec.generation() != self.generation {
+            return None;
+        }
+        self.dec
+            .last_output()
+            .and_then(|i| self.images.get(i))
+            .and_then(Option::as_ref)
     }
 }
 
