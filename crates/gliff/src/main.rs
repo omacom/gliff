@@ -789,8 +789,12 @@ fn move_local_offer(
 fn send_password(ui: &Rc<App>) {
     let watch = ui.local_clipboard.borrow().clone();
     if let (Some(watch), Some(s)) = (watch, active(ui)) {
-        watch.send_password();
-        show_hint(ui, &format!("Password ready to paste on {}", s.name));
+        if s.connected.get() {
+            watch.send_password();
+            show_hint(ui, &format!("Password ready to paste on {}", s.name));
+        } else {
+            show_hint(ui, &format!("Connect to {} to send the password", s.name));
+        }
     }
 }
 
