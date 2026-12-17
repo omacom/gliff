@@ -340,12 +340,12 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     let tabs_scroller = gtk::ScrolledWindow::builder()
         .child(&tabs)
         // External scrolls without drawing a scrollbar: an overlay
-        // scrollbar would sit on top of the tab pills. The wheel and
-        // touchpad still scroll the tabs when they overflow.
+        // scrollbar would sit on top of the tab pills.
         .hscrollbar_policy(gtk::PolicyType::External)
         .vscrollbar_policy(gtk::PolicyType::Never)
         .propagate_natural_width(true)
         .build();
+    install_wheel_scroll(&tabs_scroller);
     install_drag_autoscroll(&tabs_scroller);
     header.pack_start(&tabs_scroller);
     header.pack_start(&add_btn);
@@ -888,18 +888,7 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
     action.add_controller(hover);
 
     // The handlers rebuild the tabs, so they run once the click is done
-    // with the widget that received it. The action button claims its own
-    // clicks, so this sees only the rest of the tab.
-    let click = gtk::GestureClick::builder().button(1).build();
-    {
-        let ui = ui.clone();
-        let name = name.to_string();
-        click.connect_released(move |_, _, _, _| {
-            let (ui, name) = (ui.clone(), name.clone());
-            glib::idle_add_local_once(move || select_tab(&ui, &name));
-        });
-    }
-    tab.add_controller(click);
+    // with the widget that received it.
     {
         let ui = ui.clone();
         let name = name.to_string();
@@ -915,17 +904,53 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
         });
     }
 
-    // Drag to reorder. The source runs in the capture phase so it sees a
-    // drag before the header does, and claims it once it starts: an
-    // unclaimed drag also reaches the header's window handle, which moves
-    // (and on Hyprland floats) the whole window and takes the pointer.
+    // Drag to reorder, and click to select. A press anywhere on the tab
+    // but its action button is claimed at once, in the capture phase, so
+    // the header's window handle never sees it: GTK starts a drag only
+    // 100ms after the press, and a quicker move would otherwise reach the
+    // handle first, which moves (on Hyprland, floats) the whole window. The
+    // claim also keeps the press from any click gesture on the tab, so a
+    // press that ends without a drag is the click.
     let drag = gtk::DragSource::builder()
         .actions(gdk::DragAction::MOVE)
         .propagation_phase(gtk::PropagationPhase::Capture)
         .build();
-    drag.connect_drag_begin(|source, _| {
-        source.set_state(gtk::EventSequenceState::Claimed);
-    });
+    // Whether the current press is a click: not on the action button, and
+    // no drag started or the press was cancelled.
+    let clicking = Rc::new(Cell::new(false));
+    {
+        let (action, clicking) = (action.clone(), clicking.clone());
+        drag.connect_begin(move |source, sequence| {
+            let on_action = source.point(sequence).is_some_and(|(x, y)| {
+                source
+                    .widget()
+                    .and_then(|tab| tab.pick(x, y, gtk::PickFlags::DEFAULT))
+                    .is_some_and(|w| w == action || w.is_ancestor(&action))
+            });
+            clicking.set(!on_action);
+            if !on_action {
+                source.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+    }
+    {
+        let clicking = clicking.clone();
+        drag.connect_drag_begin(move |_, _| clicking.set(false));
+    }
+    {
+        let clicking = clicking.clone();
+        drag.connect_cancel(move |_, _| clicking.set(false));
+    }
+    {
+        let ui = ui.clone();
+        let name = name.to_string();
+        drag.connect_end(move |_, _| {
+            if clicking.replace(false) {
+                let (ui, name) = (ui.clone(), name.clone());
+                glib::idle_add_local_once(move || select_tab(&ui, &name));
+            }
+        });
+    }
     {
         let name = name.to_string();
         drag.connect_prepare(move |source, x, y| {
@@ -954,6 +979,36 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
     }
     tab.add_controller(drop);
     tab
+}
+
+/// Let a plain wheel scroll the tab strip sideways. GTK turns vertical
+/// scrolling sideways only with Shift held, and the strip scrolls only
+/// sideways; a sideways scroll, as from a touchpad, is left to GTK.
+fn install_wheel_scroll(scroller: &gtk::ScrolledWindow) {
+    let scroll = gtk::EventControllerScroll::builder()
+        .flags(gtk::EventControllerScrollFlags::BOTH_AXES)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    scroll.connect_scroll(|c, dx, dy| {
+        let Some(scroller) = c
+            .widget()
+            .and_then(|w| w.downcast::<gtk::ScrolledWindow>().ok())
+        else {
+            return glib::Propagation::Proceed;
+        };
+        if dx != 0.0 || dy == 0.0 {
+            return glib::Propagation::Proceed;
+        }
+        let adj = scroller.hadjustment();
+        // GTK's own step for a wheel notch on a strip this wide.
+        let step = match c.unit() {
+            gdk::ScrollUnit::Wheel => adj.page_size().powf(2.0 / 3.0),
+            _ => 1.0,
+        };
+        adj.set_value(adj.value() + dy * step);
+        glib::Propagation::Stop
+    });
+    scroller.add_controller(scroll);
 }
 
 /// How close to an edge of the tab strip, in pixels, a dragged tab scrolls
