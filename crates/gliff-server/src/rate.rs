@@ -304,68 +304,70 @@ pub enum Reason {
     Rate,
 }
 
-/// One quality level: what the stream gives up when the link cannot pay
-/// for full quality.
-pub struct Level {
-    /// Frame-rate ceiling; `u32::MAX` means the session maximum.
-    pub fps_cap: u32,
-    /// Keep the auxiliary chroma stream (Dual420) when the client has it.
+/// What the stream gives up when the link cannot pay for full quality.
+/// Resolution is never given up: the stream is always the client window's
+/// size. Frame rate degrades first, continuously, because the pointer is
+/// local and a sharp still picture matters more on a desktop than motion;
+/// then the chroma detail (Dual420 -> Single420 costs only coloured
+/// fringes), then frame rate again down to the floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rung {
+    /// Keep the negotiated chroma (both streams of Dual420) when the client
+    /// has it; false drops to Single420.
     pub aux: bool,
-    /// Stream resolution as a share of the full-quality fit size.
-    pub scale: f32,
+    /// Frame-rate ceiling, up to the session's.
+    pub fps: u32,
 }
 
-/// Frame rate degrades first, because the pointer is local and a sharp
-/// still picture matters more on a desktop than motion; then the chroma
-/// detail (Dual420 -> Single420 costs only coloured fringes); resolution
-/// last, because it is the most visible loss on text. The fps floors are
-/// policy: never below 15 before chroma is given up, never below 10 before
-/// resolution, 5 is the absolute floor.
-pub const LEVELS: [Level; 7] = [
-    Level {
-        fps_cap: u32::MAX,
-        aux: true,
-        scale: 1.0,
-    },
-    Level {
-        fps_cap: 30,
-        aux: true,
-        scale: 1.0,
-    },
-    Level {
-        fps_cap: 15,
-        aux: true,
-        scale: 1.0,
-    },
-    Level {
-        fps_cap: 15,
-        aux: false,
-        scale: 1.0,
-    },
-    Level {
-        fps_cap: 10,
-        aux: false,
-        scale: 1.0,
-    },
-    Level {
-        fps_cap: 10,
-        aux: false,
-        scale: 0.5,
-    },
-    Level {
-        fps_cap: 5,
-        aux: false,
-        scale: 0.5,
-    },
-];
+impl Rung {
+    /// Strictly better: the chroma detail first, then the frame rate.
+    fn better_than(&self, other: &Rung) -> bool {
+        (self.aux, self.fps) > (other.aux, other.fps)
+    }
 
-/// Picks the quality level the measured rate can pay for, with hysteresis:
-/// step down after a short hold, step up only after `hold_up`, which
-/// doubles when an up-step flaps back down. During slow start, upward
-/// moves use the first measured capacity while downward moves wait for
-/// confirmed congestion.
+    /// Different enough to be worth a move: a chroma change, or a frame
+    /// rate at least `FPS_STEP` away, so the cadence does not wander with
+    /// every rate sample.
+    fn differs(&self, other: &Rung) -> bool {
+        let (a, b) = (self.fps as f64, other.fps as f64);
+        self.aux != other.aux || (a - b).abs() >= FPS_STEP * a.max(b)
+    }
+
+    /// This rung's frame-rate ceiling under a session ceiling of `max_fps`.
+    pub fn fps(&self, max_fps: u32) -> u32 {
+        self.fps.min(max_fps).max(1)
+    }
+}
+
+/// Per-stream bits per pixel per frame the ladder aims for. Sharp desktop
+/// text wants ~0.1; the frame rate is whatever the link pays for at this.
+pub const QUALITY_BPP: f64 = 0.08;
+
+/// The quality actually used: the requested value when it is a positive,
+/// finite number, else the default. Negative, zero, infinite and NaN all fall
+/// back, so a bad `--quality-bpp` cannot break the ladder or the controller.
+pub fn resolve_quality_bpp(quality_bpp: f64) -> f64 {
+    if quality_bpp.is_finite() && quality_bpp > 0.0 {
+        quality_bpp
+    } else {
+        QUALITY_BPP
+    }
+}
+
+/// The frame rate is not given below this before the chroma detail is.
+const AUX_MIN_FPS: u32 = 30;
+/// The absolute frame-rate floor.
+const MIN_FPS: u32 = 5;
+/// A frame-rate move smaller than this share of the rate is not made.
+const FPS_STEP: f64 = 0.15;
+
+/// Picks the rung the measured rate can pay for, with hysteresis: step down
+/// after a short hold, step up only after `hold_up`, which doubles when an
+/// up-step flaps back down. During slow start, upward moves use the first
+/// measured capacity while downward moves wait for confirmed congestion.
 pub struct Ladder {
-    index: usize,
+    rung: Rung,
+    quality_bpp: f64,
     hold_up: Duration,
     below_since: Option<Instant>,
     last_change: Option<Instant>,
@@ -378,9 +380,14 @@ const MAX_HOLD_UP: Duration = Duration::from_secs(300);
 const DOWN_FLOOR_MULT: f64 = 0.9;
 
 impl Ladder {
-    pub fn new(start: usize) -> Self {
+    /// Start at `start_fps` with full chroma, aiming for `quality_bpp`.
+    pub fn new(start_fps: u32, quality_bpp: f64) -> Self {
         Self {
-            index: start.min(LEVELS.len() - 1),
+            rung: Rung {
+                aux: true,
+                fps: start_fps.max(MIN_FPS),
+            },
+            quality_bpp: resolve_quality_bpp(quality_bpp),
             hold_up: HOLD_UP,
             below_since: None,
             last_change: None,
@@ -388,56 +395,45 @@ impl Ladder {
         }
     }
 
-    pub fn level(&self) -> &'static Level {
-        &LEVELS[self.index]
+    pub fn rung(&self) -> Rung {
+        self.rung
     }
 
-    pub fn index(&self) -> usize {
-        self.index
+    /// The frame rate `rate_bps` pays for at `bpp` per stream, when each
+    /// frame is `streams` streams of `pixels`.
+    fn affordable_fps(rate_bps: f64, pixels: u64, streams: f64, bpp: f64) -> u32 {
+        let fps = 0.85 * rate_bps / (streams * pixels.max(1) as f64 * bpp);
+        fps.clamp(0.0, u32::MAX as f64) as u32
     }
 
-    /// Bits per pixel one stream gets at `level` when the link delivers
-    /// `rate_bps` and the full-quality fit size is `pixels` at `max_fps`.
-    /// A rung that would drop the auxiliary stream still pays for two when
-    /// the client cannot decode Single420 (`can_drop_aux` false).
-    fn affordable_bpp(
-        rate_bps: f64,
-        pixels: u64,
-        dual: bool,
-        can_drop_aux: bool,
-        max_fps: u32,
-        level: &Level,
-    ) -> f64 {
-        let streams = if dual && (level.aux || !can_drop_aux) {
-            2.0
-        } else {
-            1.0
-        };
-        let fps = level.fps_cap.min(max_fps).max(1) as f64;
-        let px = (pixels as f64 * level.scale as f64 * level.scale as f64).max(1.0);
-        0.85 * rate_bps / (streams * fps * px)
-    }
-
-    /// The lowest (best) level whose per-stream budget stays at or above
-    /// `floor_mult` x FLOOR_BPP; the last level when none does.
+    /// The best rung `rate_bps` pays for at `floor_mult` x the quality bpp.
+    /// A Single420 base, or a client that cannot decode Single420
+    /// (`can_drop_aux` false), keeps its chroma and only trades frame rate.
     fn select(
         rate_bps: f64,
         pixels: u64,
         dual: bool,
         can_drop_aux: bool,
         max_fps: u32,
-        floor_mult: f64,
-    ) -> usize {
-        LEVELS
-            .iter()
-            .position(|l| {
-                Self::affordable_bpp(rate_bps, pixels, dual, can_drop_aux, max_fps, l)
-                    >= floor_mult * FLOOR_BPP
-            })
-            .unwrap_or(LEVELS.len() - 1)
+        bpp: f64,
+    ) -> Rung {
+        let max_fps = max_fps.max(1);
+        let floor = MIN_FPS.min(max_fps);
+        let streams = if dual { 2.0 } else { 1.0 };
+        let full = Self::affordable_fps(rate_bps, pixels, streams, bpp);
+        if !dual || !can_drop_aux || full >= AUX_MIN_FPS.min(max_fps) {
+            return Rung {
+                aux: true,
+                fps: full.clamp(floor, max_fps),
+            };
+        }
+        Rung {
+            aux: false,
+            fps: Self::affordable_fps(rate_bps, pixels, 1.0, bpp).clamp(floor, max_fps),
+        }
     }
 
-    /// Consider a move. Returns the new index when the level changed.
+    /// Consider a move. Returns the new rung when it changed.
     #[allow(clippy::too_many_arguments)]
     pub fn consider(
         &mut self,
@@ -449,47 +445,78 @@ impl Ladder {
         dual: bool,
         can_drop_aux: bool,
         max_fps: u32,
-    ) -> Option<usize> {
+    ) -> Option<Rung> {
         let rate = link.rate_max_bps(now)?;
         // Down-moves need real (not app-limited) evidence: a static screen's
         // refinement trickle must not read as a slow link.
         let real = link.rate_recent_bps(now).is_some();
-        let sel = Self::select(rate, pixels, dual, can_drop_aux, max_fps, 1.0);
-        let down = Self::select(rate, pixels, dual, can_drop_aux, max_fps, DOWN_FLOOR_MULT);
+        let max_fps = max_fps.max(1);
+        // A lower session ceiling (a slower output) applies at once; it
+        // is not a link problem.
+        let current = Rung {
+            fps: self.rung.fps(max_fps),
+            ..self.rung
+        };
+        // The chroma stream goes only when 0.9x the quality cannot pay for
+        // it and comes back only when 1.25x can, so it does not toggle with
+        // the rate; the frame rate is what the kept streams pay for at the
+        // quality itself.
+        let band = if current.aux { DOWN_FLOOR_MULT } else { 1.25 };
+        let aux = Self::select(
+            rate,
+            pixels,
+            dual,
+            can_drop_aux,
+            max_fps,
+            band * self.quality_bpp,
+        )
+        .aux;
+        let streams = if dual && aux { 2.0 } else { 1.0 };
+        let next = Rung {
+            aux,
+            fps: Self::affordable_fps(rate, pixels, streams, self.quality_bpp)
+                .clamp(MIN_FPS.min(max_fps), max_fps),
+        };
+        let up = next.better_than(&current);
+        // The last step up to the ceiling is taken however small.
+        if !next.differs(&current) && !(up && next.fps == max_fps) {
+            self.below_since = None;
+            return None;
+        }
 
         if slow_start {
-            if sel < self.index || (down > self.index && real && recent_congestion) {
-                self.move_to(now, sel);
-                return Some(sel);
+            if up || (real && recent_congestion) {
+                self.move_to(now, next);
+                return Some(next);
             }
             return None;
         }
 
-        if sel < self.index {
+        if up {
             self.below_since = None;
-            // Step up needs headroom (1.25x the floor) and a full hold.
-            let up = Self::select(rate, pixels, dual, can_drop_aux, max_fps, 1.25);
+            // Step up only after a full hold.
             let held = self
                 .last_change
                 .is_none_or(|t| now.duration_since(t) >= self.hold_up);
-            if up < self.index && held {
+            if held {
                 self.last_step_up = Some(now);
-                self.move_to(now, up);
-                return Some(up);
+                self.move_to(now, next);
+                return Some(next);
             }
-        } else if down > self.index && real {
+        } else if real {
             let since = *self.below_since.get_or_insert(now);
             if recent_congestion || now.duration_since(since) >= HOLD_DOWN {
                 // An up-step that flaps straight back down halves how often
                 // the link gets probed upward again.
                 if self
                     .last_step_up
+                    .take()
                     .is_some_and(|t| now.duration_since(t) <= 2 * self.hold_up)
                 {
                     self.hold_up = (2 * self.hold_up).min(MAX_HOLD_UP);
                 }
-                self.move_to(now, sel);
-                return Some(sel);
+                self.move_to(now, next);
+                return Some(next);
             }
         } else {
             self.below_since = None;
@@ -497,8 +524,8 @@ impl Ladder {
         None
     }
 
-    fn move_to(&mut self, now: Instant, index: usize) {
-        self.index = index;
+    fn move_to(&mut self, now: Instant, rung: Rung) {
+        self.rung = rung;
         self.last_change = Some(now);
         self.below_since = None;
     }
@@ -533,10 +560,18 @@ pub struct RateController {
     writer_blocked: bool,
     got_ack: bool,
     streams: u32,
+    /// The most streams this session has encoded, which bounds `max`.
+    peak_streams: u32,
     pixels: u64,
+    /// The quality the ladder targets; the controller's ceiling grows with it
+    /// so a higher `--quality-bpp` can still restore full colour.
+    quality_bpp: f64,
 }
 
 pub const MAX_BPP: f64 = 0.1;
+/// A sanity bound on the target, not a policy limit: a wired link may pay
+/// for a large, high-frame-rate stream at full quality.
+const MAX_BITRATE: u32 = 250_000_000;
 pub const MIN_BPP: f64 = 0.005;
 pub const FLOOR_BPP: f64 = 0.03;
 const INITIAL_BPS: u32 = 3_000_000;
@@ -544,7 +579,13 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONGESTION_RECENCY: Duration = Duration::from_secs(2);
 
 impl RateController {
-    pub fn new(pixels: u64, streams: u32, max_fps: u32, fixed_cap: Option<u32>) -> Self {
+    pub fn new(
+        pixels: u64,
+        streams: u32,
+        max_fps: u32,
+        fixed_cap: Option<u32>,
+        quality_bpp: f64,
+    ) -> Self {
         let mut ctl = Self {
             min: 0,
             max: 0,
@@ -563,7 +604,9 @@ impl RateController {
             writer_blocked: false,
             got_ack: false,
             streams: streams.max(1),
+            peak_streams: streams.max(1),
             pixels,
+            quality_bpp: resolve_quality_bpp(quality_bpp),
         };
         ctl.set_bounds(pixels, streams, max_fps);
         ctl.target = INITIAL_BPS.clamp(ctl.min, ctl.effective_max());
@@ -573,8 +616,16 @@ impl RateController {
     fn set_bounds(&mut self, pixels: u64, streams: u32, max_fps: u32) {
         self.pixels = pixels;
         self.streams = streams.max(1);
-        self.max = ((pixels as f64 * streams.max(1) as f64 * max_fps as f64 * MAX_BPP) as u64)
-            .min(80_000_000) as u32;
+        self.peak_streams = self.peak_streams.max(self.streams);
+        // Bounded by the most streams the session has used, not the active
+        // count: after the ladder drops to Single420 the target must still
+        // be able to grow to what restoring the second stream needs, or
+        // full chroma never comes back. The ceiling uses the larger of the
+        // sanity bound and the chosen quality, so `--quality-bpp` above 0.1
+        // is not silently capped.
+        let bpp = MAX_BPP.max(self.quality_bpp);
+        self.max = ((pixels as f64 * self.peak_streams as f64 * max_fps as f64 * bpp) as u64)
+            .min(MAX_BITRATE as u64) as u32;
         // The floor must never exceed the ceiling (a tiny stream, or a
         // `--bitrate` cap below the floor), or the clamps panic.
         self.min = (((pixels as f64 * MIN_BPP * 5.0) as u64).max(100_000) as u32)
@@ -836,7 +887,7 @@ mod tests {
         pixels: u64,
         streams: u32,
         max_fps: u32,
-        level_changes: Vec<(Instant, usize)>,
+        rung_changes: Vec<(Instant, Rung)>,
         now: Instant,
         frame_id: u64,
         pending_acks: VecDeque<(Instant, u64)>,
@@ -846,12 +897,12 @@ mod tests {
         fn new(pixels: u64, streams: u32, max_fps: u32) -> Self {
             Self {
                 link: LinkEstimator::new(),
-                ctl: RateController::new(pixels, streams, max_fps, None),
-                ladder: Ladder::new(1),
+                ctl: RateController::new(pixels, streams, max_fps, None, QUALITY_BPP),
+                ladder: Ladder::new(30, QUALITY_BPP),
                 pixels,
                 streams,
                 max_fps,
-                level_changes: Vec::new(),
+                rung_changes: Vec::new(),
                 now: Instant::now(),
                 frame_id: 0,
                 pending_acks: VecDeque::new(),
@@ -878,7 +929,7 @@ mod tests {
                     let (_, id) = self.pending_acks.pop_front().unwrap();
                     self.link.on_ack(self.now, id);
                     self.ctl.on_ack(self.now, &mut self.link);
-                    if let Some(level) = self.ladder.consider(
+                    if let Some(rung) = self.ladder.consider(
                         self.now,
                         &self.link,
                         self.ctl.is_slow_start(),
@@ -888,7 +939,7 @@ mod tests {
                         true,
                         self.max_fps,
                     ) {
-                        self.level_changes.push((self.now, level));
+                        self.rung_changes.push((self.now, rung));
                     }
                     if fps == 0 && self.link.inflight_bytes() == 0 {
                         self.ctl.note_idle(self.now);
@@ -1028,17 +1079,15 @@ mod tests {
         let pixels = 2560 * 1440;
         let mut active = Sim::new(pixels, 2, 60);
         active.run(1.0, 30, 70.0, 40e6);
-        assert_eq!(
-            Ladder::select(
-                active.link.rate_max_bps(active.now).unwrap(),
-                pixels,
-                true,
-                true,
-                60,
-                1.0,
-            ),
-            0
+        let rung = Ladder::select(
+            active.link.rate_max_bps(active.now).unwrap(),
+            pixels,
+            true,
+            true,
+            60,
+            QUALITY_BPP,
         );
+        assert!(rung.aux && rung.fps >= 30, "{rung:?}");
 
         let mut sim = Sim::new(pixels, 2, 60);
         sim.run(0.001, 30, 70.0, 40e6);
@@ -1052,15 +1101,15 @@ mod tests {
             "target {}",
             sim.ctl.target()
         );
-        assert_eq!(sim.ladder.index(), 0);
-        assert!(sim.level_changes.iter().all(|(_, level)| *level < 2));
+        assert!(sim.ladder.rung().aux, "{:?}", sim.ladder.rung());
+        assert!(sim.rung_changes.iter().all(|(_, rung)| rung.aux));
     }
 
     #[test]
     fn a_slow_link_still_moves_down_during_startup() {
         let mut sim = Sim::new(2560 * 1440, 2, 60);
         sim.run(8.0, 30, 70.0, 2.5e6);
-        assert!(sim.ladder.index() >= 2, "level {}", sim.ladder.index());
+        assert!(!sim.ladder.rung().aux, "{:?}", sim.ladder.rung());
         assert!(sim.ctl.target() < 4_000_000, "target {}", sim.ctl.target());
     }
 
@@ -1068,9 +1117,9 @@ mod tests {
     fn a_capacity_drop_moves_the_ladder_down() {
         let mut sim = Sim::new(2560 * 1440, 2, 60);
         sim.run(6.0, 30, 70.0, 40e6);
-        assert_eq!(sim.ladder.index(), 0);
+        assert!(sim.ladder.rung().aux, "{:?}", sim.ladder.rung());
         sim.run(8.0, 30, 70.0, 2.5e6);
-        assert!(sim.ladder.index() >= 2, "level {}", sim.ladder.index());
+        assert!(!sim.ladder.rung().aux, "{:?}", sim.ladder.rung());
         assert!(sim.ctl.target() < 4_000_000, "target {}", sim.ctl.target());
     }
 
@@ -1124,17 +1173,25 @@ mod tests {
         (link, now)
     }
 
+    fn rung(aux: bool, fps: u32) -> Rung {
+        Rung { aux, fps }
+    }
+
     #[test]
     fn ladder_selects_by_rate() {
+        const QHD: u64 = 2560 * 1440;
         let cases = [
-            // (rate, pixels, dual, expected level)
-            (50e6, 1920 * 1080, true, 0),  // lan: full quality
-            (20e6, 1920 * 1080, true, 0),  // dsl still affords 60 fps dual
-            (2.5e6, 2560 * 1440, true, 3), // satellite: 15 fps single, full res
-            (0.3e6, 2560 * 1440, true, 6), // worse than the ladder: last level
+            // (rate, pixels, dual, max_fps, expected)
+            (50e6, 1920 * 1080, true, 60, rung(true, 60)), // lan: full quality
+            (20e6, 1920 * 1080, true, 60, rung(true, 51)), // dsl: fps between the old rungs
+            (200e6, QHD, true, 240, rung(true, 240)),      // wired: the panel's refresh
+            (45e6, QHD, true, 240, rung(true, 64)),        // wi-fi: fps the link pays for
+            (2.5e6, QHD, true, 60, rung(false, 7)),        // satellite: single, full res
+            (0.3e6, QHD, true, 60, rung(false, 5)),        // worse than the ladder: floor
+            (2.5e6, QHD, false, 60, rung(true, 7)),        // a Single420 base trades fps only
         ];
-        for (rate, pixels, dual, expected) in cases {
-            let got = Ladder::select(rate, pixels, dual, true, 60, 1.0);
+        for (rate, pixels, dual, max_fps, expected) in cases {
+            let got = Ladder::select(rate, pixels, dual, true, max_fps, QUALITY_BPP);
             assert_eq!(got, expected, "rate {rate} pixels {pixels}");
         }
     }
@@ -1142,27 +1199,88 @@ mod tests {
     #[test]
     fn a_dual_only_client_pays_for_two_streams_on_every_rung() {
         // The client decodes only Dual420: rungs cannot drop the aux
-        // stream, so the satellite rate must buy a deeper rung (lower fps
-        // or resolution) instead of an undecodable Single420 one.
-        let sel = Ladder::select(2.5e6, 2560 * 1440, true, false, 60, 1.0);
-        assert_eq!(sel, 5, "expected the half-resolution rung, got {sel}");
+        // stream, so the satellite rate buys a lower frame rate instead of
+        // an undecodable Single420 rung.
+        let sel = Ladder::select(2.5e6, 2560 * 1440, true, false, 60, QUALITY_BPP);
+        assert_eq!(sel, rung(true, 5));
+    }
+
+    #[test]
+    fn a_non_positive_quality_bpp_falls_back_to_the_default() {
+        assert_eq!(Ladder::new(30, 0.0).quality_bpp, QUALITY_BPP);
+        assert_eq!(Ladder::new(30, -1.0).quality_bpp, QUALITY_BPP);
+        assert_eq!(Ladder::new(30, 0.16).quality_bpp, 0.16);
+    }
+
+    #[test]
+    fn small_rate_changes_do_not_move_the_frame_rate() {
+        let pixels = 2560 * 1440;
+        let (link, now) = link_at(40e6);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
+        let first = ladder.consider(now, &link, true, false, pixels, true, true, 240);
+        assert!(first.is_some());
+        // A few percent more: within FPS_STEP, so even slow start, which
+        // has no headroom gate or hold, does not move.
+        let (link, later) = link_at(42e6);
+        assert_eq!(
+            ladder.consider(later.max(now), &link, true, false, pixels, true, true, 240),
+            None
+        );
+    }
+
+    #[test]
+    fn single420_steps_up_at_full_quality_when_dual420_lacks_headroom() {
+        // 12 Mbit/s pays for Dual420 at 30 fps, but not with the headroom
+        // restoring it needs: the step stays Single420, at the frame rate
+        // the link pays for rather than the headroom's.
+        let (link, now) = link_at(12e6);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
+        ladder.rung = rung(false, 40);
+        assert_eq!(
+            ladder.consider(now, &link, false, false, 1920 * 1080, true, true, 60),
+            Some(rung(false, 60))
+        );
+    }
+
+    #[test]
+    fn a_dip_within_the_down_band_keeps_dual420() {
+        // At 11 Mbit/s the quality itself pays for Dual420 at only 28 fps,
+        // but 0.9x of it still pays for 30: only the frame rate drops.
+        let (link, now) = link_at(11e6);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
+        ladder.rung = rung(true, 37);
+        assert_eq!(
+            ladder.consider(now, &link, false, true, 1920 * 1080, true, true, 60),
+            Some(rung(true, 28))
+        );
+    }
+
+    #[test]
+    fn a_small_step_up_still_reaches_the_ceiling() {
+        // 24.4 Mbit/s is about what the controller's 1080p Dual420 ceiling
+        // delivers: no 1.25x headroom on top of it, yet it pays for 60 fps.
+        let (link, now) = link_at(24.4e6);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
+        ladder.rung = rung(true, 53);
+        assert_eq!(
+            ladder.consider(now, &link, false, false, 1920 * 1080, true, true, 60),
+            Some(rung(true, 60))
+        );
     }
 
     #[test]
     fn startup_downshift_waits_for_congestion() {
         let (link, now) = link_at(2.5e6);
-        let mut ladder = Ladder::new(1);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
         let moved = ladder.consider(now, &link, true, false, 2560 * 1440, true, true, 60);
         assert_eq!(moved, None);
-        assert_eq!(
-            ladder.consider(now, &link, true, true, 2560 * 1440, true, true, 60),
-            Some(3)
-        );
+        let moved = ladder.consider(now, &link, true, true, 2560 * 1440, true, true, 60);
+        assert!(moved.is_some_and(|r| !r.aux), "{moved:?}");
         let (link, now) = link_at(50e6);
-        let mut ladder = Ladder::new(1);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
         assert_eq!(
             ladder.consider(now, &link, true, false, 1920 * 1080, true, true, 60),
-            Some(0)
+            Some(rung(true, 60))
         );
     }
 
@@ -1170,12 +1288,13 @@ mod tests {
     fn a_flap_doubles_the_up_hold() {
         let pixels = 2560 * 1440;
         let (link, mut now) = link_at(2.5e6);
-        let mut ladder = Ladder::new(3);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
+        ladder.rung = rung(false, 15);
         // Probe up succeeds after the hold on a briefly-better link...
         let (good, good_now) = link_at(8e6);
         now = now.max(good_now) + HOLD_UP;
         let up = ladder.consider(now, &good, false, false, pixels, true, true, 60);
-        assert!(up.is_some_and(|i| i < 3), "no step up: {up:?}");
+        assert!(up.is_some_and(|r| r.fps > 15), "no step up: {up:?}");
         // ...then the link is what it was; after HOLD_DOWN it steps back.
         now += HOLD_DOWN;
         let down = ladder.consider(now, &link, false, false, pixels, true, true, 60);
@@ -1188,21 +1307,66 @@ mod tests {
             link2.on_sent(t, id, bytes, false);
             t += Duration::from_millis(400);
             link2.on_ack(t, id);
-            if ladder.index() >= 3 {
+            if ladder.rung().fps <= 10 {
                 break;
             }
             ladder.consider(t, &link2, false, false, pixels, true, true, 60);
         }
         let _ = down;
-        assert!(ladder.index() >= 3, "did not step back down");
+        assert!(ladder.rung().fps <= 10, "did not step back down");
         assert!(ladder.hold_up > HOLD_UP, "hold_up did not double on a flap");
+    }
+
+    #[test]
+    fn full_chroma_can_return_after_a_drop_to_single420() {
+        // Dual420 at 60 fps drops to Single420 on a slow link. On a link
+        // that recovers, the target may only grow to the controller's
+        // ceiling, which must still pay for stepping back up to Dual420.
+        let pixels = 2560 * 1600;
+        let mut ctl = RateController::new(pixels, 2, 60, None, QUALITY_BPP);
+        ctl.reconfigure(pixels, 1, 60);
+        let ceiling = ctl.effective_max() as f64;
+        let up = Ladder::select(ceiling, pixels, true, true, 60, 1.25 * QUALITY_BPP);
+        assert!(
+            up.aux,
+            "the single-stream ceiling cannot buy back Dual420: {up:?}"
+        );
+        // The per-stream bitrate still divides by the active streams.
+        assert_eq!(ctl.stream_bitrate(), ctl.target());
+    }
+
+    #[test]
+    fn a_custom_quality_raises_the_controller_ceiling() {
+        // At the default quality a 1080p dual-stream session caps at 0.1 bpp
+        // (~24.9 Mbit/s). A higher --quality-bpp must be able to pay for full
+        // colour again instead of being silently capped at the default.
+        let pixels = 1920 * 1080;
+        let default = RateController::new(pixels, 2, 60, None, QUALITY_BPP);
+        let custom = RateController::new(pixels, 2, 60, None, 0.16);
+        assert!(custom.effective_max() > default.effective_max());
+        // After a drop to Single420 the ceiling still buys back Dual420 at
+        // the chosen quality (1.25x headroom at 30 fps needs ~29.3 Mbit/s).
+        let mut ctl = RateController::new(pixels, 2, 60, None, 0.16);
+        ctl.reconfigure(pixels, 1, 60);
+        let up = Ladder::select(
+            ctl.effective_max() as f64,
+            pixels,
+            true,
+            true,
+            60,
+            1.25 * 0.16,
+        );
+        assert!(
+            up.aux,
+            "the custom-quality ceiling cannot buy back Dual420: {up:?}"
+        );
     }
 
     #[test]
     fn a_tiny_fixed_cap_never_panics() {
         // --bitrate below the computed floor, at construction and across a
         // reconfigure to a large stream (where the floor rises).
-        let mut ctl = RateController::new(640 * 360, 1, 30, Some(50_000));
+        let mut ctl = RateController::new(640 * 360, 1, 30, Some(50_000), QUALITY_BPP);
         assert!(ctl.target() > 0);
         ctl.reconfigure(3840 * 2160, 2, 60);
         assert!(ctl.target() <= 50_000.max(ctl.min));
@@ -1260,7 +1424,7 @@ mod tests {
 
     #[test]
     fn reconfigure_keeps_the_rate() {
-        let mut ctl = RateController::new(1920 * 1080, 2, 60, None);
+        let mut ctl = RateController::new(1920 * 1080, 2, 60, None, QUALITY_BPP);
         let before = ctl.target();
         ctl.reconfigure(1280 * 720, 1, 15);
         assert_eq!(ctl.target(), before.clamp(ctl.min, ctl.effective_max()));
