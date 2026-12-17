@@ -53,14 +53,17 @@ type Senders = Rc<dyn Fn() -> Vec<UnboundedSender<ToWorker>>>;
 /// Report every change of the local clipboard to the workers. Each change
 /// first revokes the previous local offer in every session `running` names.
 /// A change to our own proxy provider stops there, and any other change is
-/// then offered to the sessions `shown` names. The returned handle offers
-/// the current selection again, for a session that has just been shown.
+/// then offered to the sessions `shown` names. `withheld` is told when a
+/// password is kept from them, and when that no longer holds. The returned
+/// handle offers the current selection again, for a session that has just
+/// been shown or a password the user wants sent.
 pub fn watch_local(
     running: impl Fn() -> Vec<UnboundedSender<ToWorker>> + 'static,
     shown: impl Fn() -> Vec<UnboundedSender<ToWorker>> + 'static,
+    withheld: impl Fn(bool) + 'static,
 ) -> Option<LocalSelection> {
     let cb = clipboard()?;
-    let watch = LocalSelection::new(running, shown);
+    let watch = LocalSelection::new(running, shown, withheld);
     {
         let watch = watch.clone();
         cb.connect_changed(move |cb| watch.offer(cb));
@@ -75,6 +78,10 @@ pub fn watch_local(
 pub struct LocalSelection {
     running: Senders,
     shown: Senders,
+    withheld: Rc<dyn Fn(bool)>,
+    /// The offer the user agreed may carry a password. Any later offer, for
+    /// a new copy or another tab, has a new generation and needs asking again.
+    password_gen: Rc<Cell<Option<u64>>>,
     /// Bumped per offer so a slow file listing for a stale one is dropped,
     /// and a read for an offer the clipboard has since moved past is refused.
     selection_gen: Rc<Cell<u64>>,
@@ -84,10 +91,13 @@ impl LocalSelection {
     pub fn new(
         running: impl Fn() -> Vec<UnboundedSender<ToWorker>> + 'static,
         shown: impl Fn() -> Vec<UnboundedSender<ToWorker>> + 'static,
+        withheld: impl Fn(bool) + 'static,
     ) -> Self {
         Self {
             running: Rc::new(running),
             shown: Rc::new(shown),
+            withheld: Rc::new(withheld),
+            password_gen: Rc::new(Cell::new(None)),
             selection_gen: Rc::new(Cell::new(0)),
         }
     }
@@ -104,6 +114,22 @@ impl LocalSelection {
     /// was revoked by the switch, and the clipboard has not changed.
     pub fn reoffer(&self) {
         let gen = self.begin();
+        self.offer_current(gen);
+    }
+
+    /// Offer the current selection even though it is marked as a password.
+    pub fn send_password(&self) {
+        let gen = self.begin();
+        self.password_gen.set(Some(gen));
+        self.offer_current(gen);
+    }
+
+    /// Whether the latest offer is one the user agreed may carry a password.
+    pub fn password_allowed(&self) -> bool {
+        self.password_gen.get() == Some(self.generation())
+    }
+
+    fn offer_current(&self, gen: u64) {
         if let Some(cb) = clipboard() {
             if !holds_remote_offer(&cb) {
                 self.read_formats(&cb, gen);
@@ -132,6 +158,7 @@ impl LocalSelection {
     pub fn begin(&self) -> u64 {
         let gen = self.selection_gen.get() + 1;
         self.selection_gen.set(gen);
+        (self.withheld)(false);
         gen
     }
 
@@ -146,15 +173,17 @@ impl LocalSelection {
             .iter()
             .map(|m| m.to_string())
             .collect();
+        let sensitive = sensitive_selection(&mimes);
+        let withheld = sensitive && !self.password_allowed();
+        (self.withheld)(withheld);
         let cb = cb.clone();
         glib::MainContext::default().spawn_local(async move {
-            let sensitive = sensitive_selection(&mimes);
             let files = if !sensitive && offers_files(&mimes) {
                 local_files(&cb, &mimes).await
             } else {
                 LocalFiles::default()
             };
-            let mime_types = if sensitive {
+            let mime_types = if withheld {
                 Vec::new()
             } else {
                 forwardable_mimes(&mimes)
@@ -235,19 +264,30 @@ async fn local_files(cb: &gdk::Clipboard, mimes: &[String]) -> LocalFiles {
     }
 }
 
+/// What a server's read of the local clipboard may return.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Access {
+    Denied,
+    /// Anything but a selection marked as a password.
+    Ordinary,
+    /// The user sent this selection knowing it is a password.
+    WithPassword,
+}
+
 /// Stream the local clipboard's `mime_type` into `reply` for the server;
 /// dropping `reply` marks the end. An error is sent as such. The server's
 /// own offer is refused: reading it would fetch the item back from the
-/// server, which would ask us for it again. `allowed` is asked when the
+/// server, which would ask us for it again. `access` is asked when the
 /// read starts: a request queued before a tab switch or a new copy must not
 /// read what the clipboard holds now.
 pub fn read_local(
     mime_type: String,
     reply: Sender<std::io::Result<Bytes>>,
-    allowed: impl FnOnce() -> bool + 'static,
+    access: impl FnOnce() -> Access + 'static,
 ) {
     glib::MainContext::default().spawn_local(async move {
-        if !allowed() {
+        let access = access();
+        if access == Access::Denied {
             let error = std::io::Error::other("clipboard offer was withdrawn");
             let _ = reply.send(Err(error)).await;
             return;
@@ -268,7 +308,7 @@ pub fn read_local(
             .iter()
             .map(|m| m.to_string())
             .collect();
-        if sensitive_selection(&available) {
+        if sensitive_selection(&available) && access != Access::WithPassword {
             let _ = reply
                 .send(Err(std::io::Error::other(
                     "clipboard selection is marked sensitive",
@@ -721,10 +761,14 @@ mod tests {
         let sessions = Rc::new(RefCell::new(vec![tx]));
         let running = sessions.clone();
         let shown = sessions.clone();
-        watch_local(
+        let withheld = Rc::new(Cell::new(false));
+        let notice = withheld.clone();
+        let watch = watch_local(
             move || running.borrow().clone(),
             move || shown.borrow().first().cloned().into_iter().collect(),
-        );
+            move |withheld| notice.set(withheld),
+        )
+        .unwrap();
         let provider = gdk::ContentProvider::new_union(&[
             gdk::ContentProvider::for_bytes(
                 "text/plain",
@@ -767,7 +811,7 @@ mod tests {
         }
         // A request racing the cleared offer must not read the live secret.
         let (reply, mut read) = tokio::sync::mpsc::channel(2);
-        read_local("text/plain".into(), reply, || true);
+        read_local("text/plain".into(), reply, || Access::Ordinary);
         let result = loop {
             context.iteration(false);
             if let Ok(result) = read.try_recv() {
@@ -780,6 +824,44 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert!(result.is_err());
+        assert!(withheld.get(), "the user was not told");
+
+        // Once the user sends it, it is offered without its files but with
+        // the hint, so clipboard histories over there skip it too.
+        watch.send_password();
+        assert!(!withheld.get());
+        let mime_types = loop {
+            context.iteration(false);
+            if let Ok(ToWorker::LocalOffer {
+                mime_types, files, ..
+            }) = rx.try_recv()
+            {
+                assert!(files.entries.is_empty());
+                break mime_types;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the password was not offered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        for mime in ["text/plain", "x-kde-passwordManagerHint"] {
+            assert!(mime_types.iter().any(|m| m == mime), "{mime} not offered");
+        }
+        let (reply, mut read) = tokio::sync::mpsc::channel(2);
+        read_local("text/plain".into(), reply, || Access::WithPassword);
+        let result = loop {
+            context.iteration(false);
+            if let Ok(result) = read.try_recv() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the password was not read"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(result.unwrap(), "private-password");
 
         // The server's offer taking the clipboard must revoke the local
         // files from every session, with no new local offer after it.
