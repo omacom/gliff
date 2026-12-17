@@ -25,4 +25,6 @@ hypr-input.workspace = true
 hypr-ipc.workspace = true
 hypr-wl.workspace = true
 rustix.workspace = true
+rayon.workspace = true
+libc = "0.2"
 dbus = "0.9"
