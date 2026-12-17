@@ -339,10 +339,13 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     let tabs = gtk::Box::builder().spacing(6).build();
     let tabs_scroller = gtk::ScrolledWindow::builder()
         .child(&tabs)
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        // External scrolls without drawing a scrollbar: an overlay
+        // scrollbar would sit on top of the tab pills.
+        .hscrollbar_policy(gtk::PolicyType::External)
         .vscrollbar_policy(gtk::PolicyType::Never)
         .propagate_natural_width(true)
         .build();
+    install_wheel_scroll(&tabs_scroller);
     header.pack_start(&tabs_scroller);
     header.pack_start(&add_btn);
     header.pack_start(&add_revealer);
@@ -946,6 +949,36 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
     }
     tab.add_controller(drop);
     tab
+}
+
+/// Let a plain wheel scroll the tab strip sideways. GTK turns vertical
+/// scrolling sideways only with Shift held, and the strip scrolls only
+/// sideways; a sideways scroll, as from a touchpad, is left to GTK.
+fn install_wheel_scroll(scroller: &gtk::ScrolledWindow) {
+    let scroll = gtk::EventControllerScroll::builder()
+        .flags(gtk::EventControllerScrollFlags::BOTH_AXES)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    scroll.connect_scroll(|c, dx, dy| {
+        let Some(scroller) = c
+            .widget()
+            .and_then(|w| w.downcast::<gtk::ScrolledWindow>().ok())
+        else {
+            return glib::Propagation::Proceed;
+        };
+        if dx != 0.0 || dy == 0.0 {
+            return glib::Propagation::Proceed;
+        }
+        let adj = scroller.hadjustment();
+        // GTK's own step for a wheel notch on a strip this wide.
+        let step = match c.unit() {
+            gdk::ScrollUnit::Wheel => adj.page_size().powf(2.0 / 3.0),
+            _ => 1.0,
+        };
+        adj.set_value(adj.value() + dy * step);
+        glib::Propagation::Stop
+    });
+    scroller.add_controller(scroll);
 }
 
 /// Show a machine's tab: switch to its running session, retrying one whose
