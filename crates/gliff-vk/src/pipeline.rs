@@ -662,9 +662,9 @@ impl DecodeStream {
         if self.dec.generation() != self.generation {
             self.images = self
                 .dec
-                .surfaces()
+                .exports()
                 .iter()
-                .map(|s| import_decoded(&self.gpu, &s.export()?))
+                .map(|desc| import_decoded(&self.gpu, desc))
                 .collect::<Result<Vec<_>>>()?;
             self.generation = self.dec.generation();
         }

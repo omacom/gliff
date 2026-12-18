@@ -90,6 +90,17 @@ if [ "$HAS_GPU" = 1 ]; then
     $PROBE roundtrip 2>/dev/null | grep -q "^PASS min RGB PSNR" || fail "GPU codec round-trip"
 fi
 $PROBE --video cpu roundtrip 2>/dev/null | grep -q "^PASS min RGB PSNR" || fail "CPU codec round-trip"
+# A usable decoder can exist without a hardware encoder, as on Apple AVD.
+if grep -q '^PASS Vulkan imports the decoder' <<< "$PROBE_GPU"; then
+    for chroma in single dual; do
+        flags=()
+        [ "$chroma" = single ] && flags+=(--single)
+        result=$(timeout 60 "$PROBE" --video cpu roundtrip --decode gpu \
+            --width 1216 --height 688 --frames 32 "${flags[@]}" 2>&1) ||
+            fail "decode-only $chroma ($result)"
+    done
+    echo "   VA-API decode-only round trips PASS"
+fi
 echo "   probe checks PASS"
 
 echo "== 2. capture->4:4:4 pipeline =="
