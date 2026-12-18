@@ -118,7 +118,7 @@ enum Cmd {
         click: bool,
     },
     /// Capture one output frame and run it through the full Dual420 4:4:4
-    /// pipeline: dmabuf import, GPU split, encode, decode, GPU recombine
+    /// pipeline. If the default GPU pipeline cannot run, retry on the CPU.
     Pipeline {
         #[arg(long)]
         output: Option<String>,
@@ -236,7 +236,25 @@ fn main() -> Result<()> {
             text,
             click,
         } => input(&target, output, &text, click)?,
-        Cmd::Pipeline { output } => pipeline(&target, &node, capture_mode, output, video)?,
+        Cmd::Pipeline { output } => {
+            let env_video = std::env::var("GLIFF_VIDEO").ok();
+            let gpu_required = cli.video.as_deref().or(env_video.as_deref()) == Some("gpu");
+            let ok = match pipeline(&target, &node, capture_mode, output.clone(), video) {
+                Err(e)
+                    if video == VideoMode::Gpu
+                        && !gpu_required
+                        && capture_mode != CaptureMode::Shm =>
+                {
+                    status(false, &format!("GPU pipeline ({e:#}); retrying on the CPU"));
+                    pipeline(&target, &node, capture_mode, output, VideoMode::Cpu)
+                        .with_context(|| format!("CPU retry after GPU pipeline failed ({e:#})"))?
+                }
+                result => result?,
+            };
+            if !ok {
+                bail!("pipeline PSNR too low");
+            }
+        }
         Cmd::ServeTest { connect, frames } => serve_test(&node, &connect, frames, video)?,
         Cmd::StreamBench {
             connect,
@@ -1616,13 +1634,14 @@ fn reference_for(src: &[u8], w: usize, h: usize, dual: bool) -> Vec<u8> {
 /// Capture one frame and push it through the exact server and client
 /// pipelines: dmabuf import, GPU split, two encodes, two decodes, GPU
 /// recombine. Compares the result with the CPU 4:4:4 reference.
+/// Returns whether the completed run passed the quality check.
 fn pipeline(
     target: &Target,
     node: &std::path::Path,
     mode: CaptureMode,
     output: Option<String>,
     video: VideoMode,
-) -> Result<()> {
+) -> Result<bool> {
     if mode == CaptureMode::Shm && video == VideoMode::Gpu {
         bail!("--capture shm frames can only go through the CPU pipeline; add --video cpu");
     }
@@ -1644,9 +1663,15 @@ fn pipeline(
         }),
     )?;
     capturer.request_frame()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let started = std::time::Instant::now();
+    let mut recaptured = false;
     let mut captured = None;
-    while std::time::Instant::now() < deadline {
+    while started.elapsed() < Duration::from_secs(5) {
+        // An idle output may not render again after the GPU attempt captured a frame.
+        if !recaptured && started.elapsed() >= Duration::from_millis(700) {
+            capturer.recapture().ok();
+            recaptured = true;
+        }
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(CaptureEvent::Frame(frame)) => {
                 captured = Some(frame);
@@ -1806,7 +1831,7 @@ fn pipeline(
             "Dual420 4:4:4 GPU pipeline on a captured frame (ran; no PSNR without a \
              CPU-mappable capture buffer)",
         );
-        return Ok(());
+        return Ok(true);
     };
 
     // What the CPU reference path makes of the same pixels, so only coding
@@ -1845,8 +1870,5 @@ fn pipeline(
         ok,
         &format!("Dual420 4:4:4 {tier} pipeline on a captured frame"),
     );
-    if !ok {
-        bail!("pipeline PSNR too low");
-    }
-    Ok(())
+    Ok(ok)
 }
