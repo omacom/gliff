@@ -104,6 +104,9 @@ impl Privacy {
         for _ in 0..3 {
             queue.roundtrip(&mut state)?;
         }
+        if let Some(bare) = state.uncovered() {
+            anyhow::bail!("cannot cover {bare}");
+        }
         let covered = state.screens.iter().filter(|s| s.cover.is_some()).count();
         tracing::info!(covered, "privacy mode on");
         let (stop, commands) = calloop::channel::channel();
@@ -313,6 +316,15 @@ impl State {
             name: String::new(),
             cover: None,
         });
+    }
+
+    /// A screen to cover that shows no black buffer yet.
+    fn uncovered(&self) -> Option<&str> {
+        self.screens
+            .iter()
+            .filter(|s| !s.name.is_empty() && s.name != self.keep)
+            .find(|s| s.cover.as_ref().is_none_or(|c| c.buffer.is_none()))
+            .map(|s| s.name.as_str())
     }
 
     fn remove_screen(&mut self, global: u32) {
