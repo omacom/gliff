@@ -17,7 +17,8 @@ use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
     OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_ENDED_BY_HOST,
-    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, PROTOCOL_VERSION,
+    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, FEATURE_CLIENT_REPEAT,
+    PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
@@ -200,10 +201,11 @@ where
     )
     .await?;
 
+    let client_repeat = caps.features.iter().any(|f| f == FEATURE_CLIENT_REPEAT);
     let input = report_setup(
         &mut writer,
         shutdown.as_mut(),
-        start_input(&cfg.target, &output.name, &keymap),
+        start_input(&cfg.target, &output.name, &keymap, client_repeat),
     )
     .await?;
     input.send(output.logical_extent()).ok();
@@ -291,6 +293,7 @@ where
         render_node: cfg.render_node.clone(),
         capture_mode: cfg.capture,
         keymap,
+        client_repeat,
     };
 
     let outputs_supported = session
@@ -600,6 +603,7 @@ struct Session {
     render_node: PathBuf,
     capture_mode: CaptureMode,
     keymap: String,
+    client_repeat: bool,
 }
 
 /// The session-wide fps ceiling; ladder levels cap below it.
@@ -861,7 +865,7 @@ impl Session {
             }
             Ok((
                 capturer,
-                start_input(&self.target, &next.name, &self.keymap)?,
+                start_input(&self.target, &next.name, &self.keymap, self.client_repeat)?,
             ))
         });
         let (capturer, input) = match started {
@@ -2137,11 +2141,12 @@ fn start_capture(
     Ok(Capturer::start(cc, sink)?)
 }
 
-fn start_input(target: &Target, output: &str, keymap: &str) -> Result<Input> {
+fn start_input(target: &Target, output: &str, keymap: &str, disable_repeat: bool) -> Result<Input> {
     let mut ic = InputConfig::new(output.to_string());
     ic.target = target.clone();
     ic.keymap = (!keymap.is_empty()).then(|| keymap.to_string());
-    tracing::debug!(bytes = keymap.len(), "client keymap");
+    ic.disable_repeat = disable_repeat;
+    tracing::debug!(bytes = keymap.len(), disable_repeat, "client keymap");
     Ok(Input::start(ic, Box::new(|_| {}))?)
 }
 
