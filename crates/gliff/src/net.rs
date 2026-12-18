@@ -379,8 +379,11 @@ impl Worker {
                 }
                 Endpoint::Ssh(ref target) => {
                     let ssh = spawn_ssh(target)?;
-                    let stderr =
-                        tokio::task::spawn_local(drain_ssh_stderr(ssh.stderr, self.status.clone()));
+                    let stderr = tokio::task::spawn_local(drain_ssh_stderr(
+                        ssh.stderr,
+                        tokio::io::stderr(),
+                        self.status.clone(),
+                    ));
                     let result = session(
                         ssh.stdout,
                         ssh.stdin,
@@ -405,9 +408,12 @@ impl Worker {
     }
 }
 
-async fn drain_ssh_stderr(mut stderr: impl AsyncRead + Unpin, status: StdSender<Status>) {
+async fn drain_ssh_stderr(
+    mut stderr: impl AsyncRead + Unpin,
+    mut terminal: impl AsyncWrite + Unpin,
+    status: StdSender<Status>,
+) {
     const MAX_PROMPT_LINE: usize = 512;
-    let mut terminal = tokio::io::stderr();
     let mut chunk = [0; 4096];
     let mut line = Vec::new();
     let mut shown = false;
@@ -1372,6 +1378,37 @@ mod session_tests {
         ] {
             assert_eq!(tailscale_check_url(line.as_bytes()), None, "{line:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn tailscale_prompt_arrives_while_stderr_is_still_open() {
+        let (reader, mut writer) = tokio::io::duplex(16);
+        let (status_tx, status_rx) = std::sync::mpsc::channel();
+        let drain = tokio::spawn(drain_ssh_stderr(reader, tokio::io::sink(), status_tx));
+
+        let url = tokio::time::timeout(WAIT, async {
+            let overlong = format!(
+                "# To authenticate, visit: https://login.tailscale.com/a/{}\n",
+                "x".repeat(600)
+            );
+            writer.write_all(overlong.as_bytes()).await.unwrap();
+            writer
+                .write_all(b"# To authenticate, visit: https://login.tailscale.com/a/test-123\n")
+                .await
+                .unwrap();
+            loop {
+                if let Ok(Status::SshCheck(url)) = status_rx.try_recv() {
+                    return url;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the check URL before stderr closes");
+        assert_eq!(url, "https://login.tailscale.com/a/test-123");
+
+        drop(writer);
+        drain.await.unwrap();
     }
 
     /// The server end of a real worker session on the CPU tier, and the
