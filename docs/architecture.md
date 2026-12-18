@@ -278,8 +278,10 @@ Every crate with `unsafe` documents the safety requirements at each block.
 - **Screen selection.** A server that listed the `outputs` feature sends
   `Outputs` (the enabled monitors, the one shown, whether it can switch)
   when the session starts and on `ClientMsg::ListOutputs`. `SelectOutput`
-  starts capture and input threads on the named monitor, then ends the old
-  ones, refits the stream to the window and restarts it from a keyframe.
+  starts a capture thread on the named monitor and ends the old one, moves
+  the virtual pointer there while the keyboard, with its layout and held
+  keys, stays, then refits the stream to the window and restarts it from a
+  keyframe.
   The new capture gets a channel of its own, so frames and stops queued by
   the old one never reach the session, and a static screen that sends no
   first frame is recaptured with full damage after 700 ms, as at the

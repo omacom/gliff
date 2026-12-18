@@ -292,8 +292,6 @@ where
         target: cfg.target.clone(),
         render_node: cfg.render_node.clone(),
         capture_mode: cfg.capture,
-        keymap,
-        client_repeat,
     };
 
     let outputs_supported = session
@@ -602,8 +600,6 @@ struct Session {
     target: Target,
     render_node: PathBuf,
     capture_mode: CaptureMode,
-    keymap: String,
-    client_repeat: bool,
 }
 
 /// The session-wide fps ceiling; ladder levels cap below it.
@@ -735,7 +731,6 @@ impl Session {
             | ClientMsg::ClipboardAbort { .. } => {}
             ClientMsg::Keymap { keymap } if !keymap.is_empty() => {
                 tracing::debug!(bytes = keymap.len(), "client keymap changed");
-                self.keymap = keymap.clone();
                 self.inject(InputCmd::SetKeymap(keymap))
             }
             ClientMsg::Keymap { .. } => {}
@@ -834,8 +829,9 @@ impl Session {
         Ok(())
     }
 
-    /// Mirror the monitor `name` instead of the current output, with capture
-    /// and input threads of its own. Returns the new capture channel, so no
+    /// Mirror the monitor `name` instead of the current output, with a
+    /// capture thread of its own and the pointer moved there; the keyboard
+    /// stays, so its layout and held keys carry over. Returns the new capture channel, so no
     /// frame or stop from the old capture can reach the session; `None` when
     /// nothing changed.
     fn select_output(&mut self, name: &str) -> Result<Option<UnboundedReceiver<Incoming>>> {
@@ -850,7 +846,7 @@ impl Session {
         let next = mirrored_output(monitor);
         let (tx, rx) = mpsc::unbounded_channel();
         let allow_shm = !matches!(self.video, VideoTier::Gpu(_));
-        let started = start_capture(
+        let capturer = start_capture(
             &self.target,
             &next.name,
             &self.render_node,
@@ -863,22 +859,20 @@ impl Session {
             if self.require_shm {
                 capturer.use_shm()?;
             }
-            Ok((
-                capturer,
-                start_input(&self.target, &next.name, &self.keymap, self.client_repeat)?,
-            ))
+            if let Some(input) = &self.output.input {
+                input.set_output(&next.name)?;
+            }
+            Ok(capturer)
         });
-        let (capturer, input) = match started {
-            Ok(threads) => threads,
+        let capturer = match capturer {
+            Ok(capturer) => capturer,
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), output = name, "cannot switch output");
                 return Ok(None);
             }
         };
         tracing::info!(output = name, next.width, next.height, "switching output");
-        self.inject(InputCmd::ReleaseAll);
         drop(self.output.capturer.replace(capturer));
-        drop(self.output.input.replace(input));
         self.output.output = next;
         self.inject(self.output.logical_extent());
         self.pending = None;

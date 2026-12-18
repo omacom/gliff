@@ -248,6 +248,29 @@ impl State {
         self.pointer.frame();
     }
 
+    fn bind_output(&mut self, name: &str) -> Result<()> {
+        let (output, info) = self.outputs.find(name)?;
+        let t = now_ms();
+        for b in std::mem::take(&mut self.pressed_buttons) {
+            self.pointer.button(t, b, wl_pointer::ButtonState::Released);
+        }
+        self.pointer.frame();
+        let bound = self.ptr_mgr.create_virtual_pointer_with_output(
+            Some(&self.wl_seat),
+            Some(&output),
+            &self.qh,
+            (),
+        );
+        std::mem::replace(&mut self.pointer, bound).destroy();
+        self.binding = Binding::new(
+            (info.width, info.height, info.scale, info.transform),
+            info.logical_size(),
+        );
+        self.bound = Some(output);
+        tracing::info!(output = %info.name, extent = ?self.binding.extent, "input moved");
+        Ok(())
+    }
+
     /// A `wl_output` burst for the bound output finished. Hyprland (0.56,
     /// and current main) silently stops delivering a bound virtual pointer's
     /// motion after the output's mode changes — the pointer stays frozen
@@ -403,6 +426,9 @@ impl LoopState for State {
                 self.keyboard.modifiers(dep, lat, lock, group);
             }
             InputCmd::SetExtent { width, height } => self.binding.set_extent(width, height),
+            InputCmd::SetOutput { name, done } => {
+                let _ = done.send(self.bind_output(&name));
+            }
             InputCmd::ReleaseAll => self.release_all(),
             InputCmd::Stop => self.stop(),
         }

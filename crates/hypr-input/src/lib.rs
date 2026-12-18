@@ -104,6 +104,12 @@ pub enum InputCmd {
         width: u32,
         height: u32,
     },
+    /// Bind the pointer to another output, keeping the keyboard and its
+    /// layout; `done` gets the outcome.
+    SetOutput {
+        name: String,
+        done: mpsc::Sender<Result<()>>,
+    },
     ReleaseAll,
     Stop,
 }
@@ -153,6 +159,15 @@ impl Input {
 
     pub fn release_all(&self) -> Result<()> {
         self.send(InputCmd::ReleaseAll)
+    }
+
+    pub fn set_output(&self, name: &str) -> Result<()> {
+        let (done, outcome) = mpsc::channel();
+        self.send(InputCmd::SetOutput {
+            name: name.to_owned(),
+            done,
+        })?;
+        outcome.recv().map_err(|_| Error::ThreadGone)?
     }
 }
 
