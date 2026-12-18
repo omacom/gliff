@@ -24,21 +24,9 @@ are in `docs/development.md`.
   hypr-input ◄ Key/Pointer ◄─────┼──────────────┼──◄ GTK event controllers
 ```
 
-Nothing touches pixels on the CPU. On the server the captured dmabuf is
-imported once per ring buffer, the split shader writes the encoders' input
-surfaces (VA-API allocations, exported as dmabufs and imported into Vulkan
-once), and the VA-API encoders read them in place; only the coded bytes come
-back to the CPU. On the client the two VA-API decoders write their surfaces,
-the recombine shader samples them through the same kind of import and
-writes a linear BGRX image, and GTK imports that image as a dmabuf texture.
+Pixels stay on the GPU. The diagram shows VA-API encoding. The server imports each captured dmabuf once per ring buffer. The split shader writes to the imported VA-API input when it supports storage writes. Otherwise, as with Vulkan Video, the shader writes to a scratch image and the server copies it to the encoder input. On the client, the two VA-API decoders write their surfaces, the recombine shader samples them and writes a linear BGRX image, and GTK imports that image as a dmabuf texture.
 
-Without a VA-API H.264 codec, either end falls back to the CPU tier (`gliff-sw`,
-`--video cpu`): the server maps the captured buffer and converts BGRA to
-I420 in one fused fixed-point pass (AVX2 row kernels chosen at run time,
-rows spread over rayon), OpenH264 encodes it on up to four threads, and the
-client converts the decoded I420 straight back to BGRA the same way. The
-CPU tier prefers one 4:2:0 stream, since the second stream doubles the
-encode work; `--full-chroma` on a CPU server keeps Dual420 for a GPU client.
+The server and client can fall back independently to the CPU tier (`gliff-sw`, `--video cpu`). The server maps the captured buffer and converts BGRA to I420 in one fused fixed-point pass (AVX2 row kernels chosen at run time, rows spread over rayon). OpenH264 encodes it on up to four threads, and the client converts the decoded I420 straight back to BGRA the same way. The CPU tier prefers one 4:2:0 stream, since the second stream doubles the encode work. `--full-chroma` on a CPU server keeps Dual420 for a GPU client.
 
 Keyboard, pointer, resize, frame acks and keyframe requests flow client→server;
 video, cursor and pongs flow server→client.
@@ -134,17 +122,7 @@ Every crate with `unsafe` documents the safety requirements at each block.
   `--low-bandwidth` drops to a single 4:2:0 stream with chroma upsampled on
   decode.
 
-- **Vulkan for pixels, VA-API for the codec.** Import, colour conversion,
-  split, recombine and export happen in Vulkan compute; the H.264 encode and
-  decode happen in VA-API, which every AMD and Intel generation supports with
-  driver rate control (Mesa's Intel Vulkan driver has no Vulkan Video encode
-  on its newest chips and no bitrate control at all). Every codec surface is
-  allocated by the VA-API driver, exported once as a dmabuf and imported into
-  Vulkan, never the reverse: AMD's encoder refuses external input buffers.
-  The two APIs meet at CPU waits, which the pipeline already had: the split
-  submission blocks before the encoder starts, and `vaSyncSurface` precedes
-  the recombine. gliff writes its own SPS, PPS and slice headers and hands
-  them to the driver as packed headers, so one path serves both vendors.
+- **Vulkan for pixels, VA-API or Vulkan Video for H.264.** Import, colour conversion, split, recombine and export happen in Vulkan compute. The server opens a VA-API display and selects a codec based on its capabilities. It selects Vulkan Video if the VA-API capabilities lack a usable H.264 encoder and Vulkan Video exposes one. The client decodes through VA-API. For the VA-API path, the driver allocates the codec surfaces, which gliff exports as dmabufs and imports into Vulkan. AMD's encoder refuses external input buffers. gliff waits for the Vulkan split before VA-API encoding and calls `vaSyncSurface` before recombining decoded pictures. gliff supplies SPS, PPS and slice headers to the VA-API encoder as packed headers.
 
 - **Low-delay H.264.** The encoder emits IDR then P frames with one reference
   and no reordering (POC type 0), High profile, CABAC, CBR at the configured
@@ -329,7 +307,6 @@ H.264 encode/decode, Dual420 and Single420, the server loop, the GTK client,
 keymap upload, remote cursor, shortcut inhibit, reconnect, the clipboard
 bridge (any mime type and files, lazily streamed), and the ssh path between
 machines. Earlier Intel generations use the same path and are not yet run.
-NVIDIA has no VA-API encoder and is not a target for the GPU tier.
 
 Not yet built, roughly in priority order:
 

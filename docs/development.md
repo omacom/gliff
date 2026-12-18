@@ -20,12 +20,7 @@ failures raise a notification and are logged to `target/dev-build.log`. The
 remote end of an SSH session still runs the `gliff-server` installed there.
 
 Needs Rust, a C++ toolchain (the vendored OpenH264 build; nasm speeds it up),
-and the runtime libraries in the `pkgbuild/PKGBUILD` `depends`. The GPU tier
-needs a Vulkan driver for compute (Mesa RADV or ANV) and a VA-API H.264
-driver on the same GPU (`mesa` on AMD, `intel-media-driver` on Intel);
-without both, gliff uses the CPU tier. The compute shaders are committed as SPIR-V
-(`crates/gliff-vk/shaders/build.sh` rebuilds them with `glslc`), and the
-libva bindings as bindgen output (`crates/gliff-va/bindings/gen.sh`).
+and the runtime libraries in the `pkgbuild/PKGBUILD` `depends`. The GPU tier needs Vulkan compute and a VA-API display on the same GPU. The server can encode through either VA-API or Vulkan Video. The client needs a VA-API decoder whose output Vulkan can import. See the [hardware notes](hardware-quirks.md) for driver specifics. The compute shaders are committed as SPIR-V (`crates/gliff-vk/shaders/build.sh` rebuilds them with `glslc`), and the libva bindings as bindgen output (`crates/gliff-va/bindings/gen.sh`).
 
 Verify the machine first:
 
