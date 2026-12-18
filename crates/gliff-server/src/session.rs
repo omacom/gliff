@@ -244,8 +244,12 @@ where
         compositor_clipboard,
     );
 
+    reader.set_idle_limit(Some(CLIENT_SILENCE_LIMIT));
     let mut msg_rx = spawn_reader(reader);
     let (writer, mut write_reports) = Writer::spawn(writer);
+    let mut pings =
+        tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     capturer.request_frame().ok();
     let first_frame_deadline =
@@ -340,6 +344,10 @@ where
                 if elapsed > session.frame_interval() {
                     session.ctl.note_writer_blocked();
                 }
+                ControlFlow::Continue(())
+            }
+            _ = pings.tick() => {
+                session.writer.send(ServerMsg::Ping { t: now_ms() }, Vec::new());
                 ControlFlow::Continue(())
             }
             // The one-shot first-frame rescue: a static screen produces no
@@ -471,7 +479,11 @@ where
                         ClipboardMsg::Data { data_len, .. } if *data_len as usize <= CHUNK => {
                             match reader.read_payload(*data_len).await {
                                 Ok(b) => b,
-                                Err(_) => break,
+                                Err(gliff_transport::Error::Closed) => break,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "cannot read the client's clipboard payload");
+                                    break;
+                                }
                             }
                         }
                         ClipboardMsg::Data { .. } => break,
@@ -565,6 +577,14 @@ const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
 /// How long a session the host ends waits for the client to take the notice,
 /// so a dead link cannot hold the exit.
 const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
+/// How often the server pings the client mid-session.
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+/// How long the client may send nothing at all (not even a Pong) before
+/// the session ends. Three missed pings: long enough for a congested link,
+/// short enough that a sleeping client does not hold the capture for
+/// minutes.
+const CLIENT_SILENCE_LIMIT: Duration = Duration::from_secs(15);
+
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;

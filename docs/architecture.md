@@ -91,6 +91,8 @@ Every crate with `unsafe` documents the safety requirements at each block.
   disconnected until it is clicked. Clients that predate code 257 reconnect
   as they would after any other error.
 
+- **A silent peer counts as gone.** A peer that sleeps or loses its network can leave its TCP connection open for minutes. Each end sends a `Ping` every 5 s mid-session using the protocol's existing `Ping` and `Pong` messages. A read ends the session after 15 s without new bytes, including while a payload is arriving. The server tears down capture without an `ERROR_ENDED_BY_HOST` notice so a client that wakes can reconnect. The client drops the frozen picture, releases the keyboard and shows its reconnect status. See the cursor capture notes in `docs/hardware-quirks.md` for the compositor failure that can occur while a sleeping client still holds a capture.
+
 - **Why not UDP.** Measured on 2026-09-14 between two Wi-Fi machines over
   Tailscale's direct path (MTU 1280, 330-380 Mbit/s of SSH throughput, RTT
   3-12 ms with contention spikes): a 1856x1238 Dual420 mirror ran at 58 fps
