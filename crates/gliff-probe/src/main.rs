@@ -1224,6 +1224,13 @@ fn bench(iters: usize) -> Result<()> {
                 let _ = convert::yuv444_to_bgra(&src);
             })
         });
+        time(
+            "half-size BGRA (CPU server)",
+            iters,
+            Box::new(move || {
+                std::hint::black_box(downscale_bgra(&bgra, w, h, w / 2, h / 2));
+            }),
+        );
     }
     Ok(())
 }
