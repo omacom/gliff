@@ -687,6 +687,7 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
             eprintln!("CLIP-RECV-FILES: {} entries", files.len());
             Ok(None)
         }
+        let mut app_closed = false;
         while got < frames {
             let msg = reader.read_msg::<ServerMsg>().await?;
             match msg {
@@ -735,7 +736,7 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                 }
                 ServerMsg::CursorShape { argb_len, .. } => { let _ = reader.read_payload(argb_len).await?; }
                 ServerMsg::AppTitle { title } => eprintln!("APP-TITLE: {title}"),
-                ServerMsg::AppClosed => { eprintln!("APP-CLOSED"); break; }
+                ServerMsg::AppClosed => { eprintln!("APP-CLOSED"); app_closed = true; break; }
                 // The server offers its selection; ask for one item and keep it once complete.
                 ServerMsg::ClipboardOffer { serial, mime_types, files, .. } => {
                     recv_serial = serial;
@@ -788,6 +789,10 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                 ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } | ServerMsg::Error { .. } => {}
                 _ => {}
             }
+        }
+        if app_closed {
+            status(keyframes >= 1, &format!("the app closed after {got} frames ({keyframes} keyframes)"));
+            return Ok::<(), anyhow::Error>(());
         }
         writer.write_msg(&ClientMsg::Bye).await?;
         eprintln!("RESULT decoded {got} frames, {keyframes} keyframes");

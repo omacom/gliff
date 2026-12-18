@@ -398,6 +398,8 @@ if command -v foot >/dev/null; then
     [ "$appfull" != 0 ] || fail "remote app: the window is not fullscreen on its screen"
     hyprctl dispatch "hl.dsp.window.close({ window = \"address:$appaddr\" })" >/dev/null
     wait_recv "APP-CLOSED" "$applog" || fail "remote app: the client was not told the app closed"
+    wait "$apcp" || fail "remote app: the client failed after the app closed ($(tail -3 "$applog" | tr '\n' ' '))"
+    grep -q "^PASS the app closed" "$applog" || fail "remote app: the client did not end on the app's close ($(tail -3 "$applog" | tr '\n' ' '))"
     for _ in $(seq 1 30); do kill -0 "$apsp" 2>/dev/null || break; sleep 0.2; done
     kill -0 "$apsp" 2>/dev/null && fail "remote app: the session outlived its app"
     [ "$(app_screens)" = 0 ] || fail "remote app: the private screen outlived the app"
