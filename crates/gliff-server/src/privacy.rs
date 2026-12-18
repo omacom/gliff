@@ -307,6 +307,9 @@ impl Drop for InputBlock {
 /// How often a device that would not come back on is tried again.
 const RESTORE_RETRY: Duration = Duration::from_secs(1);
 
+/// How long the guard keeps trying.
+const RESTORE_GIVE_UP: Duration = Duration::from_secs(600);
+
 /// Tries on privacy mode's end before the guard takes over.
 const DROP_RESTORE_TRIES: usize = 3;
 
@@ -347,7 +350,7 @@ fn enable(instance: &hypr_ipc::Instance, devices: &[String]) -> Vec<String> {
 
 /// The guard's whole life: wait for the server `pid` to end, or to ask for
 /// it, then turn the devices in `record` back on, trying again until they
-/// are all on or the compositor is gone.
+/// are all on, the compositor no longer answers, or ten minutes passed.
 pub fn restore_input_after(
     pid: u32,
     instance: Option<&str>,
@@ -364,10 +367,19 @@ pub fn restore_input_after(
         .read_to_string(&mut devices)?;
     let devices: Vec<String> = devices.lines().map(str::to_string).collect();
     let instance = hypr_ipc::Instance::discover(instance)?;
+    let since = std::time::Instant::now();
     let mut left = devices;
     loop {
         left = enable(&instance, &left);
-        if left.is_empty() || !instance.socket_path().exists() {
+        if left.is_empty() {
+            break;
+        }
+        if std::os::unix::net::UnixStream::connect(instance.socket_path()).is_err() {
+            tracing::warn!(devices = ?left, "the compositor is gone; local input left off");
+            break;
+        }
+        if since.elapsed() >= RESTORE_GIVE_UP {
+            tracing::warn!(devices = ?left, "giving up on turning the local input back on");
             break;
         }
         std::thread::sleep(RESTORE_RETRY);
