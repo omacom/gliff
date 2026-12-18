@@ -382,12 +382,15 @@ echo "== 17. remote apps =="
 if command -v foot >/dev/null; then
     app_windows() { hyprctl clients -j | python3 -c "import sys,json; print(sum(1 for c in json.load(sys.stdin) if c['workspace']['name'].startswith('gliff-app-')))"; }
     app_screens() { hyprctl monitors -j | python3 -c "import sys,json; print(sum(1 for m in json.load(sys.stdin) if m['name'].startswith('gliff-')))"; }
-    run_app() {
-        "$SERVER" --listen 127.0.0.1:9056 --app "foot -T 'e2e app' sleep 600" --instance "$NEST_SIG" >/tmp/gliff-e2e-app-server.log 2>&1 &
+    start_app() {
+        "$SERVER" --listen 127.0.0.1:9056 --app "$1" --instance "$NEST_SIG" >/tmp/gliff-e2e-app-server.log 2>&1 &
         apsp=$!; PIDS+=("$apsp"); sleep 2
         applog=$(mktemp)
         timeout 60 $PROBE --video "$CLIENT_VIDEO" serve-test --connect 127.0.0.1:9056 --frames 100000 >"$applog" 2>&1 &
         apcp=$!; PIDS+=("$apcp")
+    }
+    run_app() {
+        start_app "foot -T 'e2e app' sleep 600"
         wait_recv "APP-TITLE: e2e app" "$applog" || fail "remote app: no title ($(tail -3 "$applog" | tr '\n' ' '))"
     }
     run_app
@@ -402,6 +405,14 @@ if command -v foot >/dev/null; then
     kill "$apcp"
     for _ in $(seq 1 30); do [ "$(app_windows)" = 0 ] && break; sleep 0.2; done
     [ "$(app_windows)" = 0 ] || fail "remote app: the app outlived the client"
+    kill "$apsp" 2>/dev/null; sleep 1
+    # A client gone before the app's window opens: the window still closes.
+    start_app "sleep 3; foot -T 'e2e late' sleep 600"
+    sleep 1; kill "$apcp"
+    late_windows() { hyprctl clients -j | python3 -c "import sys,json; print(sum(1 for c in json.load(sys.stdin) if c['title'] == 'e2e late'))"; }
+    for _ in $(seq 1 40); do [ "$(late_windows)" != 0 ] && break; sleep 0.2; done
+    for _ in $(seq 1 30); do [ "$(late_windows)" = 0 ] && break; sleep 0.2; done
+    [ "$(late_windows)" = 0 ] || fail "remote app: an app still starting outlived the client"
     kill "$apsp" 2>/dev/null; sleep 1
     rm -f "$applog"
     echo "   remote apps PASS"

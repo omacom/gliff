@@ -287,7 +287,9 @@ Every crate with `unsafe` documents the safety requirements at each block.
   client as `AppTitle`, and once a window has existed and none is left
   (or none opened within 30 s) it sends `AppClosed`, stops encoding, lets
   the writer flush for at most half a second and ends. Ending the session any
-  other way first closes the app's windows through `close_window`. Every
+  other way first closes the app's windows through `close_window`; if
+  none has opened yet, it waits for the first, up to those 30 s, and
+  closes it. Every
   hyprctl call takes the legacy form first and the Lua one (`eval
   hl.workspace_rule`, `eval hl.exec_cmd`, `hl.dsp.window.close`) when a
   Lua config refuses it. The client's `--app` passes the command

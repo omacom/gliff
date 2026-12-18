@@ -3,7 +3,8 @@
 //! first window opens fullscreen, above the bar the remote's shell puts on
 //! every screen. The session follows the
 //! app's title and ends when its last window closes; ending the session
-//! first closes the app as its close button would.
+//! first closes the app as its close button would, waiting for a window
+//! still to come for as long as the app may take to open one.
 
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,8 @@ pub struct App {
     instance: hypr_ipc::Instance,
     workspace: String,
     stop: Option<std::sync::mpsc::Sender<()>>,
-    watcher: Option<std::thread::JoinHandle<()>>,
+    watcher: Option<std::thread::JoinHandle<Watch>>,
+    launched: bool,
 }
 
 struct Watch {
@@ -65,18 +67,20 @@ impl App {
                     let closed = matches!(poll, Some(Poll::Closed));
                     if let Some(poll) = poll {
                         if polls.send(poll).is_err() || closed {
-                            return;
+                            break;
                         }
                     }
                 }
+                watch
             })?;
         // The app exists before the command runs, so a failed start below
         // still closes whatever opened.
-        let app = Self {
+        let mut app = Self {
             instance: instance.clone(),
             workspace,
             stop: Some(stop),
             watcher: Some(watcher),
+            launched: false,
         };
         instance
             .bare_workspace_on(&app.workspace, output)
@@ -84,6 +88,7 @@ impl App {
         instance
             .exec_on_workspace(&app.workspace, command)
             .context("start the app")?;
+        app.launched = true;
         tracing::info!(command, workspace = app.workspace, "app started");
         Ok((app, polled))
     }
@@ -117,18 +122,28 @@ impl Watch {
 impl Drop for App {
     fn drop(&mut self) {
         drop(self.stop.take());
-        if let Some(watcher) = self.watcher.take() {
-            let _ = watcher.join();
+        let watch = self.watcher.take().and_then(|w| w.join().ok());
+        let (started, mut opened) = watch.map_or((Instant::now(), true), |w| (w.started, w.opened));
+        opened |= !self.launched;
+        if !opened {
+            tracing::info!("waiting for the app's first window to close it");
         }
-        let windows = self
-            .instance
-            .clients()
-            .map(|clients| on_workspace(clients, &self.workspace))
-            .unwrap_or_default();
-        for window in windows {
-            if let Err(e) = self.instance.close_window(&window.address) {
-                tracing::warn!(error = %e, "cannot close the app's window");
+        loop {
+            let windows = self
+                .instance
+                .clients()
+                .map(|clients| on_workspace(clients, &self.workspace))
+                .unwrap_or_default();
+            opened |= !windows.is_empty();
+            for window in windows {
+                if let Err(e) = self.instance.close_window(&window.address) {
+                    tracing::warn!(error = %e, "cannot close the app's window");
+                }
             }
+            if opened || started.elapsed() >= OPEN_TIMEOUT {
+                break;
+            }
+            std::thread::sleep(POLL_INTERVAL);
         }
     }
 }
