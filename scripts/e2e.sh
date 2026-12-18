@@ -409,12 +409,16 @@ if command -v foot >/dev/null; then
     [ "$(app_windows)" = 0 ] || fail "remote app: the app outlived the client"
     kill "$apsp" 2>/dev/null; sleep 1
     # A client gone before the app's window opens: the window still closes.
-    start_app "sleep 3; foot -T 'e2e late' sleep 600"
-    sleep 1; kill "$apcp"
+    late=$(mktemp -u)
+    start_app "sleep 3; foot -T 'e2e late' sh -c 'touch $late; sleep 600'"
+    wait_recv "HelloAck" "$applog" || fail "remote app: the late app's client never connected ($(tail -3 "$applog" | tr '\n' ' '))"
+    kill "$apcp"
+    for _ in $(seq 1 40); do [ -e "$late" ] && break; sleep 0.2; done
+    [ -e "$late" ] || fail "remote app: the late app never opened its window"
     late_windows() { hyprctl clients -j | python3 -c "import sys,json; print(sum(1 for c in json.load(sys.stdin) if c['title'] == 'e2e late'))"; }
-    for _ in $(seq 1 40); do [ "$(late_windows)" != 0 ] && break; sleep 0.2; done
     for _ in $(seq 1 30); do [ "$(late_windows)" = 0 ] && break; sleep 0.2; done
     [ "$(late_windows)" = 0 ] || fail "remote app: an app still starting outlived the client"
+    rm -f "$late"
     kill "$apsp" 2>/dev/null; sleep 1
     rm -f "$applog"
     echo "   remote apps PASS"
