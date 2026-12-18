@@ -15,7 +15,7 @@ use crate::h264::annexb::{nal_units, NAL_IDR, NAL_PPS, NAL_SLICE, NAL_SPS};
 use crate::h264::parser::{
     parse_pps, parse_slice_header, parse_sps, Mmco, Pps, ScalingLists, SliceHeader, SliceType, Sps,
 };
-use crate::surface::{Surface, UsageHint};
+use crate::surface::{PrimeDescriptor, Surface, UsageHint};
 use crate::{Error, Result};
 
 #[derive(Clone, Copy)]
@@ -30,6 +30,7 @@ struct Stream {
     context: Context,
     /// One per DPB slot, then the spare.
     surfaces: Vec<Surface>,
+    exports: Vec<PrimeDescriptor>,
     slots: Vec<Option<DpbPicture>>,
     /// The surface the last `decode` returned, valid until the next one.
     last_output: Option<usize>,
@@ -93,6 +94,11 @@ impl H264Decoder {
     /// The surfaces pictures land in; replaced when `generation` changes.
     pub fn surfaces(&self) -> &[Surface] {
         self.stream.as_ref().map_or(&[], |s| s.surfaces.as_slice())
+    }
+
+    /// DMA-BUF exports in the same order as `surfaces`.
+    pub fn exports(&self) -> &[PrimeDescriptor] {
+        self.stream.as_ref().map_or(&[], |s| s.exports.as_slice())
     }
 
     pub fn generation(&self) -> u64 {
@@ -274,6 +280,12 @@ impl H264Decoder {
             .collect::<Result<Vec<_>>>()?;
         let targets: Vec<&Surface> = surfaces.iter().collect();
         let context = Context::new(&self.display, &self.config, cw, ch, &targets)?;
+        // v4l2-request selects DMA-BUF capture only if the first decode
+        // target is already exported, and later targets must match that layout.
+        let exports = surfaces
+            .iter()
+            .map(Surface::export)
+            .collect::<Result<Vec<_>>>()?;
         tracing::info!(
             coded = format!("{cw}x{ch}"),
             dpb_slots,
@@ -284,6 +296,7 @@ impl H264Decoder {
             pps: Pps::default(),
             context,
             surfaces,
+            exports,
             slots: vec![None; dpb_slots],
             last_output: None,
         });
