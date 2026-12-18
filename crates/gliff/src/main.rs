@@ -894,7 +894,7 @@ fn refresh_tabs(ui: &Rc<App>) {
     // the address bar away from where the first tab starts.
     let has_tabs = ui.tabs.first_child().is_some();
     if let Some(scroller) = ui.tabs.ancestor(gtk::ScrolledWindow::static_type()) {
-        scroller.set_visible(has_tabs);
+        scroller.set_visible(has_tabs && ui.cli.app.is_none());
     }
     if !has_tabs {
         show_address_bar(ui, true);
