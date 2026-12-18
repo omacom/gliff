@@ -65,8 +65,9 @@ To build from source, see [docs/development.md](docs/development.md).
 gliff user@host
 ```
 
-This mirrors the screen that has focus on the remote machine. To pick a
-screen, or to get a private one:
+This mirrors the screen that has focus on the remote machine, or creates a
+private headless screen automatically if the remote has no active monitor. To
+pick a screen, or to always get a private one:
 
 ```
 gliff --output DP-1 user@host   # mirror a named remote screen

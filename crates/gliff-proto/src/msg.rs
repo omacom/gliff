@@ -34,7 +34,7 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_APP];
+pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_CLIENT_REPEAT, FEATURE_APP];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
@@ -42,6 +42,11 @@ pub const FEATURE_LOCK_STATE: &str = "lock-state";
 /// A session that runs one app on its private screen: the server sends
 /// `AppTitle` as the app's title changes and `AppClosed` when it is gone.
 pub const FEATURE_APP: &str = "app";
+/// The client drives key repeat: the server uploads a non-repeating
+/// virtual-keyboard keymap so network jitter cannot cause runaway remote
+/// repeats, and the client forwards local auto-repeat presses as
+/// `ClientMsg::Key { pressed: true }` for an already-held keycode.
+pub const FEATURE_CLIENT_REPEAT: &str = "client-repeat";
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
