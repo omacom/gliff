@@ -144,13 +144,16 @@ impl Privacy {
 /// in meanwhile. One session per desktop holds them, through a lock on the
 /// record of what is off. A guard process, detached from the server, shares
 /// that lock and turns the recorded devices back on if the server dies
-/// first, so no other session takes them over before that.
+/// first, so no other session takes them over before that. A device that
+/// will not come back on when privacy mode ends is left to the guard,
+/// which keeps trying.
 struct InputBlock {
     instance: hypr_ipc::Instance,
     off: Arc<Mutex<Off>>,
     stop: Option<std::sync::mpsc::Sender<()>>,
     watcher: Option<std::thread::JoinHandle<()>>,
-    guard: std::process::Child,
+    guard: Option<std::process::Child>,
+    path: std::path::PathBuf,
 }
 
 struct Off {
@@ -198,6 +201,7 @@ impl InputBlock {
             anyhow::bail!("another session on this desktop is in privacy mode");
         }
         record.set_len(0)?;
+        let _ = std::fs::remove_file(restore_request(&path));
         // The guard's stdin shares the record's lock until the guard ends.
         let guard = std::process::Command::new(std::env::current_exe()?)
             .arg("--instance")
@@ -221,7 +225,8 @@ impl InputBlock {
             })),
             stop: None,
             watcher: None,
-            guard,
+            guard: Some(guard),
+            path,
         };
         block.turn_off_new()?;
         tracing::info!(devices = ?block.off.lock().unwrap().off, "local input off");
@@ -273,10 +278,41 @@ impl Drop for InputBlock {
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.join();
         }
-        enable(&self.instance, &self.off.lock().unwrap().recorded);
-        let _ = self.guard.kill();
-        let _ = self.guard.wait();
+        let mut left = self.off.lock().unwrap().recorded.clone();
+        for _ in 0..DROP_RESTORE_TRIES {
+            left = enable(&self.instance, &left);
+            if left.is_empty() {
+                break;
+            }
+            std::thread::sleep(RESTORE_RETRY);
+        }
+        let Some(mut guard) = self.guard.take() else {
+            return;
+        };
+        if left.is_empty() {
+            let _ = guard.kill();
+            let _ = guard.wait();
+            return;
+        }
+        tracing::warn!(devices = ?left, "local input still off; the guard keeps trying");
+        if let Err(e) = std::fs::File::create(restore_request(&self.path)) {
+            tracing::warn!(error = %e, "cannot hand the local input to the guard");
+        }
+        let _ = std::thread::Builder::new()
+            .name("gliff-privacy-guard".into())
+            .spawn(move || guard.wait());
     }
+}
+
+/// How often a device that would not come back on is tried again.
+const RESTORE_RETRY: Duration = Duration::from_secs(1);
+
+/// Tries on privacy mode's end before the guard takes over.
+const DROP_RESTORE_TRIES: usize = 3;
+
+/// A file whose existence asks the guard to restore the input now.
+fn restore_request(record: &std::path::Path) -> std::path::PathBuf {
+    record.with_extension("restore")
 }
 
 /// Gliff's own and other programs' virtual devices carry the session's
@@ -287,23 +323,39 @@ fn is_physical(name: &str) -> bool {
         && !name.starts_with("unknown-device")
 }
 
-fn enable(instance: &hypr_ipc::Instance, devices: &[String]) {
-    for device in devices {
-        if let Err(e) = instance.set_device_enabled(device, true) {
-            tracing::warn!(device, error = %e, "cannot turn the local input back on");
+/// Turn `devices` back on; returns the ones still off that the compositor
+/// still has.
+fn enable(instance: &hypr_ipc::Instance, devices: &[String]) -> Vec<String> {
+    let mut left: Vec<String> = devices
+        .iter()
+        .filter(|device| match instance.set_device_enabled(device, true) {
+            Ok(()) => false,
+            Err(e) => {
+                tracing::warn!(device, error = %e, "cannot turn the local input back on");
+                true
+            }
+        })
+        .cloned()
+        .collect();
+    if !left.is_empty() {
+        if let Ok(present) = instance.input_devices() {
+            left.retain(|device| present.contains(device));
         }
     }
+    left
 }
 
-/// The guard's whole life: wait for the server `pid` to end, then turn the
-/// devices in `record` back on.
+/// The guard's whole life: wait for the server `pid` to end, or to ask for
+/// it, then turn the devices in `record` back on, trying again until they
+/// are all on or the compositor is gone.
 pub fn restore_input_after(
     pid: u32,
     instance: Option<&str>,
     record: &std::path::Path,
 ) -> Result<()> {
     let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
-    while proc.exists() {
+    let request = restore_request(record);
+    while proc.exists() && !request.exists() {
         std::thread::sleep(Duration::from_millis(500));
     }
     let mut devices = String::new();
@@ -312,7 +364,15 @@ pub fn restore_input_after(
         .read_to_string(&mut devices)?;
     let devices: Vec<String> = devices.lines().map(str::to_string).collect();
     let instance = hypr_ipc::Instance::discover(instance)?;
-    enable(&instance, &devices);
+    let mut left = devices;
+    loop {
+        left = enable(&instance, &left);
+        if left.is_empty() || !instance.socket_path().exists() {
+            break;
+        }
+        std::thread::sleep(RESTORE_RETRY);
+    }
+    let _ = std::fs::remove_file(&request);
     Ok(())
 }
 
@@ -566,5 +626,46 @@ mod tests {
         ] {
             assert!(!is_physical(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_device_that_will_not_come_back_on_is_tried_again() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("gliff-privacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let instance = hypr_ipc::Instance {
+            signature: "sig".into(),
+            dir: dir.clone(),
+        };
+        let listener = UnixListener::bind(instance.socket_path()).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut refusals = 1;
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut buf = [0u8; 512];
+                let n = conn.read(&mut buf).unwrap();
+                let cmd = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let reply = if cmd == "j/devices" {
+                    r#"{"keyboards": [{"name": "kbd"}]}"#.to_string()
+                } else if cmd == "keyword device[kbd]:enabled 1" && refusals > 0 {
+                    refusals -= 1;
+                    "busy".to_string()
+                } else if cmd == "keyword device[kbd]:enabled 1" {
+                    "ok".to_string()
+                } else if cmd == "stop" {
+                    return;
+                } else {
+                    "no such device".to_string()
+                };
+                conn.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let devices = vec!["kbd".to_string(), "unplugged".to_string()];
+        assert_eq!(enable(&instance, &devices), vec!["kbd".to_string()]);
+        assert!(enable(&instance, &["kbd".to_string()]).is_empty());
+        let _ = instance.request("stop");
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

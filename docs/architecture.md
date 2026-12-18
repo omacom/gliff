@@ -261,8 +261,11 @@ Every crate with `unsafe` documents the safety requirements at each block.
   with privacy mode, the server binary run with a hidden
   `--restore-input-after PID` and in a process group of its own, waits for
   the server to end and turns the recorded devices back on if it died
-  first. The record is the guard's stdin, so the guard holds the lock until
-  it is done. Hyprland does not report whether a device is enabled, so
+  first. A device that will not come back on when privacy mode ends is
+  tried three times, then left to the guard, asked through a `.restore`
+  file beside the record, which tries every second until each device still
+  plugged in is on or the compositor is gone. The record is the guard's
+  stdin, so the guard holds the lock until it is done. Hyprland does not report whether a device is enabled, so
   every recorded device comes back on. A mirrored session refuses:
   covering the screen it shows would only send black.
 
