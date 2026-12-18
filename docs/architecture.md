@@ -238,6 +238,17 @@ Every crate with `unsafe` documents the safety requirements at each block.
   never baked into the video. An image with no visible shape falls back to the
   default pointer (see `hardware-quirks.md` for why Hyprland sends those).
 
+- **Screen lock.** The server has the compositor run the lock (`exec` over
+  Hyprland IPC, or `hl.dsp.exec_cmd` on a Lua config), so it runs in the
+  graphical session's environment and not ssh's: `omarchy-system-lock`
+  where that exists, since the Omarchy shell draws the lock screen and does
+  not answer logind, and `loginctl lock-session auto` elsewhere, whose Lock
+  signal the desktop's idle daemon answers. `ClientMsg::LockScreen` locks
+  now; once `LockOnDisconnect` arms it, the session's teardown locks,
+  however the connection ended. While armed, the server pings the client
+  every 5 s and ends the session after 15 s without a word from it, so a
+  client that lost power or its network still locks the screen.
+
 - **Clipboard.** Lazy, typed and chunked; `gliff_proto::clipboard` has the
   rules and `gliff_transport::clipboard` the engine both peers run. A new
   selection is announced as an `Offer` of mime types (plus a file list when it
