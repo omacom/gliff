@@ -39,7 +39,8 @@ struct Cli {
     #[arg(long, requires = "listen")]
     allow_remote: bool,
     /// Mirror an existing output: a name like `DP-1`, or `auto` for the
-    /// focused one (the default).
+    /// focused one (the default; falls back to a headless output when no
+    /// monitor is available).
     #[arg(long, conflicts_with = "headless")]
     output: Option<String>,
     /// Create a dedicated headless output sized and scaled to the client
