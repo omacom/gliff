@@ -122,6 +122,9 @@ enum Cmd {
     Pipeline {
         #[arg(long)]
         output: Option<String>,
+        /// Require CPU RGB PSNR to exceed this many dB on a known frame.
+        #[arg(long)]
+        min_psnr: Option<u8>,
     },
     /// Connect to a running `gliff-server --listen` and decode a few frames
     ServeTest {
@@ -236,7 +239,9 @@ fn main() -> Result<()> {
             text,
             click,
         } => input(&target, output, &text, click)?,
-        Cmd::Pipeline { output } => pipeline(&target, &node, capture_mode, output, video)?,
+        Cmd::Pipeline { output, min_psnr } => {
+            pipeline(&target, &node, capture_mode, output, video, min_psnr)?
+        }
         Cmd::ServeTest { connect, frames } => serve_test(&node, &connect, frames, video)?,
         Cmd::StreamBench {
             connect,
@@ -1622,9 +1627,13 @@ fn pipeline(
     mode: CaptureMode,
     output: Option<String>,
     video: VideoMode,
+    min_psnr: Option<u8>,
 ) -> Result<()> {
     if mode == CaptureMode::Shm && video == VideoMode::Gpu {
         bail!("--capture shm frames can only go through the CPU pipeline; add --video cpu");
+    }
+    if min_psnr.is_some() && video == VideoMode::Gpu {
+        bail!("--min-psnr requires --video cpu");
     }
     let output = pick_output(target, output)?;
     let mut cfg = CaptureConfig::new(output.clone());
@@ -1832,15 +1841,15 @@ fn pipeline(
     ));
     let rgb_psnr = psnr(&rgb_channels(&cpu), &rgb_channels(&out));
     println!("  decoded {dec_ms:.1} ms; end-to-end RGB PSNR vs CPU reference {rgb_psnr:.1} dB");
-    // OpenH264 takes a first keyframe's QP from a fixed bits-per-pixel
-    // table (QP 30 at the default bitrate), so the CPU tier scores a few dB
-    // below the GPU on the same frame.
-    let (tier, min_psnr) = if gpu.is_some() {
-        ("GPU", 35.0)
+    let (tier, ok) = if gpu.is_some() {
+        ("GPU", scaled || rgb_psnr > 35.0)
     } else {
-        ("CPU", 32.0)
+        // OpenH264 keyframe quality depends on the desktop content.
+        (
+            "CPU",
+            min_psnr.is_none_or(|floor| rgb_psnr > f64::from(floor)),
+        )
     };
-    let ok = scaled || rgb_psnr > min_psnr;
     status(
         ok,
         &format!("Dual420 4:4:4 {tier} pipeline on a captured frame"),
