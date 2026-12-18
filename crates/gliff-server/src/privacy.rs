@@ -30,6 +30,7 @@ pub struct Privacy {
     stop: Option<calloop::channel::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     input: Option<InputBlock>,
+    failures: tokio::sync::mpsc::UnboundedReceiver<String>,
 }
 
 impl Drop for Privacy {
@@ -73,6 +74,7 @@ struct State {
     layer_shell: ZwlrLayerShellV1,
     screens: Vec<Screen>,
     stopped: bool,
+    failures: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 impl Privacy {
@@ -81,6 +83,7 @@ impl Privacy {
         let input = InputBlock::start(target.instance()?).context("turn the local input off")?;
         let (conn, globals, mut queue) = hypr_wl::init::<State>(target)?;
         let qh = queue.handle();
+        let (failures, failed) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State {
             conn: conn.clone(),
             keep: keep.to_string(),
@@ -91,6 +94,7 @@ impl Privacy {
                 .context("the compositor has no layer shell")?,
             screens: Vec::new(),
             stopped: false,
+            failures,
         };
         let outputs: Vec<(u32, u32)> = globals.contents().with_list(|list| {
             list.iter()
@@ -114,14 +118,25 @@ impl Privacy {
             .name("gliff-privacy".into())
             .spawn(move || {
                 if let Err(e) = hypr_wl::run_loop(conn, queue, commands, &mut state) {
-                    tracing::warn!(error = %e, "privacy covers lost the compositor");
+                    let _ = state
+                        .failures
+                        .send(format!("the covers lost the compositor: {e}"));
                 }
             })?;
         Ok(Self {
             stop: Some(stop),
             thread: Some(thread),
             input: Some(input),
+            failures: failed,
         })
+    }
+
+    /// Wait until a screen can no longer be covered.
+    pub async fn failure(&mut self) -> String {
+        self.failures
+            .recv()
+            .await
+            .unwrap_or_else(|| "the covers stopped".into())
     }
 }
 
@@ -386,7 +401,12 @@ impl State {
         let black = match black_buffer(&self.shm, qh, width, height) {
             Ok(black) => black,
             Err(e) => {
-                tracing::warn!(error = %e, "cannot draw a privacy cover");
+                let name = self
+                    .screens
+                    .iter()
+                    .find(|s| s.global == global)
+                    .map_or_else(String::new, |s| s.name.clone());
+                let _ = self.failures.send(format!("cannot cover {name}: {e}"));
                 return;
             }
         };

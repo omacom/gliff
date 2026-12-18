@@ -244,7 +244,9 @@ Every crate with `unsafe` documents the safety requirements at each block.
   every other output a `zwlr_layer_surface_v1` on the overlay layer,
   anchored to all edges, exclusive zone -1, no keyboard interactivity,
   showing one zero-filled XRGB buffer, and refuses privacy mode if any of
-  those outputs shows no buffer once set up. A thread keeps serving that
+  those outputs shows no buffer once set up. Later, an output that cannot
+  be covered or a lost connection turns privacy mode off and tells the
+  client so. A thread keeps serving that
   connection: an output that appears gets a cover once it has a name, one
   that goes drops its own. The compositor removes the surfaces when the
   connection closes, so a dying server cannot leave screens covered. The

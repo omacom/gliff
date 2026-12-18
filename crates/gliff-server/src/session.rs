@@ -320,6 +320,11 @@ where
                     ControlFlow::Break(())
                 }
             },
+            reason = privacy_failure(&mut privacy) => {
+                tracing::warn!(reason, "privacy mode failed; turning it off");
+                privacy = session.set_privacy(false, privacy.take(), &cfg.target);
+                ControlFlow::Continue(())
+            }
             // A signal during setup waits here too, so it also ends in order.
             () = &mut shutdown => {
                 tracing::info!("session ended by signal");
@@ -581,6 +586,13 @@ const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;
+
+async fn privacy_failure(privacy: &mut Option<crate::privacy::Privacy>) -> String {
+    match privacy {
+        Some(privacy) => privacy.failure().await,
+        None => std::future::pending().await,
+    }
+}
 
 impl Session {
     /// Cover or uncover the remote's other screens, only while this session
