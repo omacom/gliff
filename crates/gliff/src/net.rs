@@ -23,7 +23,7 @@ use gliff_transport::clipboard::progress::Progress;
 use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
 use gliff_transport::{spawn_ssh, Framed, SshTarget};
 use gliff_vk::{Decoder, DisplayFrame, Gpu};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver};
 
 use crate::clipboard::{Bridge, ToWorker};
@@ -47,6 +47,8 @@ const MAX_ZOOMED_PIXELS: u64 = 7680 * 4320;
 const MAX_ZOOMED_SIDE: u32 = 8192;
 // Matches the cursor size the UI accepts (`remote_cursor`).
 const MAX_CURSOR: u32 = 1024;
+/// Give stderr time to finish without waiting on helpers that kept it open.
+const SSH_STDERR_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 /// How long a failed write waits for a notice the server sent before it
 /// closed; by then the notice has already arrived, so this is generous.
 const LAST_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
@@ -68,6 +70,7 @@ pub struct Picture {
 /// is deliberately absent: it travels with each `Picture`, so the UI never
 /// maps clicks against a configuration whose frame is not on screen yet.
 pub enum Status {
+    SshCheck(String),
     Connected {
         /// "server tier→client tier", e.g. "GPU→CPU".
         video: String,
@@ -376,7 +379,9 @@ impl Worker {
                 }
                 Endpoint::Ssh(ref target) => {
                     let ssh = spawn_ssh(target)?;
-                    session(
+                    let stderr =
+                        tokio::task::spawn_local(drain_ssh_stderr(ssh.stderr, self.status.clone()));
+                    let result = session(
                         ssh.stdout,
                         ssh.stdin,
                         self.video,
@@ -385,7 +390,10 @@ impl Worker {
                         self.input,
                         self.keymap,
                     )
-                    .await
+                    .await;
+                    drop(ssh.child);
+                    let _ = tokio::time::timeout(SSH_STDERR_DRAIN_WAIT, stderr).await;
+                    result
                 }
             }
         });
@@ -395,6 +403,47 @@ impl Worker {
             let _ = status.send(Status::Closed);
         }
     }
+}
+
+async fn drain_ssh_stderr(mut stderr: impl AsyncRead + Unpin, status: StdSender<Status>) {
+    const MAX_PROMPT_LINE: usize = 512;
+    let mut terminal = tokio::io::stderr();
+    let mut chunk = [0; 4096];
+    let mut line = Vec::new();
+    let mut shown = false;
+    while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
+        let chunk = &chunk[..n];
+        if !shown {
+            for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+                let remaining = MAX_PROMPT_LINE - line.len();
+                line.extend_from_slice(&part[..part.len().min(remaining)]);
+                if part.ends_with(b"\n") {
+                    if let Some(url) = tailscale_check_url(&line) {
+                        let _ = status.send(Status::SshCheck(url.to_owned()));
+                        shown = true;
+                        break;
+                    }
+                    line.clear();
+                }
+            }
+        }
+        let _ = terminal.write_all(chunk).await;
+    }
+}
+
+fn tailscale_check_url(line: &[u8]) -> Option<&str> {
+    const PROMPT: &str = "# To authenticate, visit: ";
+    const CHECK_URL: &str = "https://login.tailscale.com/a/";
+    let url = std::str::from_utf8(line.strip_suffix(b"\n")?)
+        .ok()?
+        .trim_end()
+        .strip_prefix(PROMPT)?;
+    let token = url.strip_prefix(CHECK_URL)?;
+    (!token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+    .then_some(url)
 }
 
 /// The decode pipeline: VA-API and Vulkan compute on the GPU, or OpenH264 on
@@ -1306,6 +1355,24 @@ mod session_tests {
     use tokio::sync::mpsc::UnboundedSender;
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn tailscale_prompt_requires_a_complete_login_url() {
+        assert_eq!(
+            tailscale_check_url(
+                b"# To authenticate, visit: https://login.tailscale.com/a/test-123\r\n"
+            ),
+            Some("https://login.tailscale.com/a/test-123")
+        );
+        for line in [
+            "# To authenticate, visit: https://login.tailscale.com/a/truncated",
+            "# To authenticate, visit: https://login.tailscale.com/a/test/extra\n",
+            "# To authenticate, visit: https://login.tailscale.com.example.org/a/test\n",
+            "# To authenticate, visit: https://login.tailscale.com/a/\n",
+        ] {
+            assert_eq!(tailscale_check_url(line.as_bytes()), None, "{line:?}");
+        }
+    }
 
     /// The server end of a real worker session on the CPU tier, and the
     /// UI's channels to it.
