@@ -649,9 +649,12 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
         } else {
             Vec::new()
         };
-        // GLIFF_SELECT_OUTPUT asks to mirror that screen; each Outputs
-        // report prints as OUTPUTS.
+        // GLIFF_SELECT_OUTPUT asks to mirror that screen at the second
+        // frame; GLIFF_SELECT_FROM, the screen a file names once it exists.
+        // Each Outputs report prints as OUTPUTS.
         let select_output = std::env::var("GLIFF_SELECT_OUTPUT").ok();
+        let select_from = std::env::var("GLIFF_SELECT_FROM").ok().map(PathBuf::from);
+        let mut selected = false;
         let recv_file = std::env::var("GLIFF_RECV_CLIP_FILE").ok();
         let recv_dir = std::env::var("GLIFF_RECV_CLIP_DIR").ok().map(PathBuf::from);
         let mut clip_recv: Vec<u8> = Vec::new();
@@ -718,8 +721,13 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                             writer.write_msg(&ClientMsg::Key { keycode, pressed: false }).await?;
                         }
                     }
-                    if got == 2 {
-                        if let Some(name) = select_output.clone() {
+                    let choice = match &select_from {
+                        Some(file) => std::fs::read_to_string(file).ok().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+                        None => select_output.clone().filter(|_| got >= 2),
+                    };
+                    if !selected {
+                        if let Some(name) = choice {
+                            selected = true;
                             eprintln!("SELECTED {name}");
                             writer.write_msg(&ClientMsg::SelectOutput { name }).await?;
                         }

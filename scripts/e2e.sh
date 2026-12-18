@@ -409,7 +409,22 @@ kill "$sdp" "$ssp" 2>/dev/null; sleep 1
 grep -q "^OUTPUTS: current=gliff[^ ]* selectable=false" "$selectlog" || fail "a private screen offered to switch ($(grep OUTPUTS "$selectlog" | head -1))"
 grep -q "^OUTPUTS: current=$first" "$selectlog" && fail "a private screen switched to $first"
 hyprctl output remove "$second" >/dev/null 2>&1
-rm -f "$selectlog"
+# A screen plugged in after the session started can be chosen too.
+"$SERVER" --listen 127.0.0.1:9053 --output "$first" --instance "$NEST_SIG" >/tmp/gliff-e2e-select-server.log 2>&1 &
+ssp=$!; PIDS+=("$ssp"); sleep 2
+damage & sdp=$!; PIDS+=("$sdp")
+plugged=$(mktemp -u)
+GLIFF_SELECT_FROM=$plugged timeout 30 $PROBE --video "$CLIENT_VIDEO" serve-test --connect 127.0.0.1:9053 --frames 100000 >"$selectlog" 2>&1 &
+spp=$!; PIDS+=("$spp")
+wait_recv "^OUTPUTS: current=$first" "$selectlog" || fail "plugged screen: no session ($(tail -2 "$selectlog" | tr '\n' ' '))"
+hyprctl output create headless e2eplugged >/dev/null 2>&1; sleep 1
+third=$(hyprctl monitors -j | python3 -c "import sys,json; print(next(m['name'] for m in json.load(sys.stdin) if 'e2eplugged' in m['name']))")
+hyprctl eval "hl.monitor({ output = \"$third\", mode = \"1024x768@60\", position = \"auto\", scale = 1 })" >/dev/null 2>&1; sleep 1
+echo "$third" > "$plugged.tmp" && mv "$plugged.tmp" "$plugged"
+wait_recv "^OUTPUTS: current=$third" "$selectlog" || fail "the server did not switch to a screen plugged in mid-session ($(grep OUTPUTS "$selectlog" | tr '\n' ' '))"
+kill "$spp" "$sdp" "$ssp" 2>/dev/null; sleep 1
+hyprctl output remove "$third" >/dev/null 2>&1
+rm -f "$selectlog" "$plugged"
 echo "   screen selection PASS"
 
 echo "E2E PASS: all checks passed"
