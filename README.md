@@ -65,8 +65,9 @@ To build from source, see [docs/development.md](docs/development.md).
 gliff user@host
 ```
 
-This mirrors the screen that has focus on the remote machine. To pick a
-screen, or to get a private one:
+This mirrors the screen that has focus on the remote machine, or creates a
+private headless screen automatically if the remote has no active monitor. To
+pick a screen, or to always get a private one:
 
 ```
 gliff --output DP-1 user@host   # mirror a named remote screen
@@ -76,7 +77,9 @@ gliff --headless user@host      # a private remote screen, sized and
 
 A mirrored screen keeps its own size and is fitted into the window. A private
 screen follows the window as you resize it, and is removed when you
-disconnect.
+disconnect. On a private screen the remote pointer is drawn into the picture
+and the local one is hidden; `--show-local-pointer` keeps the local pointer
+too, which moves with no delay while the remote one trails it.
 
 A private screen is one more output of the remote's Hyprland session, not a
 separate session. Unlocking the lock screen through gliff unlocks the

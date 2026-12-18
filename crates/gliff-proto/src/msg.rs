@@ -34,13 +34,22 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_SCREEN_LOCK];
+pub const FEATURES: &[&str] = &[
+    FEATURE_LOCK_STATE,
+    FEATURE_CLIENT_REPEAT,
+    FEATURE_SCREEN_LOCK,
+];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
 
 /// The client sends `ClientMsg::LockScreen` and `LockOnDisconnect`.
 pub const FEATURE_SCREEN_LOCK: &str = "screen-lock";
+/// The client drives key repeat: the server uploads a non-repeating
+/// virtual-keyboard keymap so network jitter cannot cause runaway remote
+/// repeats, and the client forwards local auto-repeat presses as
+/// `ClientMsg::Key { pressed: true }` for an already-held keycode.
+pub const FEATURE_CLIENT_REPEAT: &str = "client-repeat";
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -56,6 +65,10 @@ pub const ERROR_NO_CODEC: u16 = 3;
 /// output, or the video, capture or input pipeline failed to start. It is
 /// outside the incompatible range, so a client may reconnect.
 pub const ERROR_SETUP: u16 = 256;
+/// The host ended the session on purpose, so the client should not reconnect
+/// it on its own. Clients that predate this code treat it like any non-fatal
+/// error and reconnect.
+pub const ERROR_ENDED_BY_HOST: u16 = 257;
 
 pub fn is_incompatible(code: u16) -> bool {
     (1..256).contains(&code)
@@ -820,6 +833,10 @@ mod tests {
                 "8202860102f5818400000a0a18641832",
             ),
             (ServerMsg::error(ERROR_VERSION, "m"), "82098301616d01"),
+            (
+                ServerMsg::error(ERROR_ENDED_BY_HOST, "m"),
+                "820983190101616d01",
+            ),
         ];
         for (msg, bytes) in server {
             assert_eq!(hex(&minicbor::to_vec(&msg).unwrap()), bytes, "{msg:?}");

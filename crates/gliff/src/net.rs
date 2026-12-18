@@ -5,6 +5,7 @@
 //! The Vulkan objects live entirely on this worker thread; only dmabuf fds
 //! and plain values cross to the GTK thread.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::mpsc::{Sender as StdSender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,8 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, FEATURE_LOCK_STATE, PROTOCOL_VERSION,
+    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_CLIENT_REPEAT,
+    FEATURE_LOCK_STATE, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -45,6 +47,9 @@ const MAX_ZOOMED_PIXELS: u64 = 7680 * 4320;
 const MAX_ZOOMED_SIDE: u32 = 8192;
 // Matches the cursor size the UI accepts (`remote_cursor`).
 const MAX_CURSOR: u32 = 1024;
+/// How long a failed write waits for a notice the server sent before it
+/// closed; by then the notice has already arrived, so this is generous.
+const LAST_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// A decoded frame with the geometry it was configured under, so the UI
 /// never paints a frame with another configuration's view or scale (frames
@@ -110,12 +115,38 @@ pub enum Status {
     /// The two ends speak different protocol versions, so retrying cannot
     /// help.
     Incompatible(String),
+    /// The host ended the session on purpose, so it is not reconnected.
+    EndedByHost(String),
     Closed,
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct Incompatible(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct EndedByHost(String);
+
+fn server_error(code: u16, message: String) -> anyhow::Error {
+    if is_incompatible(code) {
+        Incompatible(message).into()
+    } else if code == ERROR_ENDED_BY_HOST {
+        EndedByHost(message).into()
+    } else {
+        anyhow::anyhow!("server error {code}: {message}")
+    }
+}
+
+fn error_status(e: anyhow::Error) -> Status {
+    e.downcast::<Incompatible>()
+        .map(|Incompatible(message)| Status::Incompatible(message))
+        .or_else(|e| {
+            e.downcast::<EndedByHost>()
+                .map(|EndedByHost(message)| Status::EndedByHost(message))
+        })
+        .unwrap_or_else(|e| Status::Error(e.to_string()))
+}
 
 /// A remote cursor image: `argb` holds `width` x `height` BGRA pixels.
 pub struct CursorShape {
@@ -361,10 +392,7 @@ impl Worker {
             }
         });
         if let Err(e) = result {
-            let _ = status.send(match e.downcast::<Incompatible>() {
-                Ok(Incompatible(message)) => Status::Incompatible(message),
-                Err(e) => Status::Error(e.to_string()),
-            });
+            let _ = status.send(error_status(e));
         } else {
             let _ = status.send(Status::Closed);
         }
@@ -445,6 +473,17 @@ fn tier_label(pipeline: Option<VideoPipeline>, decoder: &VideoDecoder) -> String
     format!("{server}→{}", decoder.label())
 }
 
+/// Track held keys for an older server without `client-repeat`, returning true
+/// for auto-repeat presses that should be dropped.
+fn is_legacy_repeat(held_keys: &mut BTreeSet<u32>, keycode: u32, pressed: bool) -> bool {
+    if pressed {
+        !held_keys.insert(keycode)
+    } else {
+        held_keys.remove(&keycode);
+        false
+    }
+}
+
 async fn session<R, W>(
     rd: R,
     wr: W,
@@ -496,6 +535,7 @@ where
     let mut headless = false;
     let mut lockable = false;
     let mut server_locks = false;
+    let mut server_client_repeat = false;
     let (mut cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
@@ -511,6 +551,7 @@ where
                 }
                 tracing::debug!(?features, "server features");
                 server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
+                server_client_repeat = features.iter().any(|f| f == FEATURE_CLIENT_REPEAT);
                 headless = session.headless;
                 lockable = features
                     .iter()
@@ -538,12 +579,7 @@ where
                 )?;
                 break (cfg, pipeline);
             }
-            ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
-                return Err(Incompatible(message).into())
-            }
-            ServerMsg::Error { code, message, .. } => {
-                anyhow::bail!("server error {code}: {message}")
-            }
+            ServerMsg::Error { code, message, .. } => return Err(server_error(code, message)),
             other => anyhow::bail!("unexpected message before StreamConfig: {other:?}"),
         }
     };
@@ -608,6 +644,7 @@ where
         let clipboard = clipboard.clone();
         tokio::task::spawn_local(async move {
             let mut follow_keymap = true;
+            let mut held_keys: BTreeSet<u32> = BTreeSet::new();
             loop {
                 let msg = tokio::select! {
                     biased;
@@ -625,6 +662,12 @@ where
                         Some(ToWorker::Send(
                             ClientMsg::LockScreen | ClientMsg::LockOnDisconnect { .. },
                         )) if !lockable => continue,
+                        Some(ToWorker::Send(ClientMsg::Key { keycode, pressed }))
+                            if !server_client_repeat
+                                && is_legacy_repeat(&mut held_keys, keycode, pressed) =>
+                        {
+                            continue;
+                        }
                         Some(ToWorker::Send(m)) => m,
                         Some(ToWorker::Zoom(z)) => {
                             let _ = zoom_tx.send(z);
@@ -673,7 +716,9 @@ where
     loop {
         let read = tokio::select! {
             read = reader.read_msg::<ServerMsg>() => read,
-            _ = &mut ui_gone => return Ok(()),
+            // Only the UI closing ends it here: the input task also drops its
+            // sender when a write fails, which the writes arm reports.
+            Ok(()) = &mut ui_gone, if !ui_gone.is_terminated() => return Ok(()),
             Some(z) = zoom_rx.recv() => {
                 if !zoom.want(z) {
                     continue;
@@ -721,8 +766,22 @@ where
                 continue;
             }
             written = &mut writes => {
-                written.context("writer task")?.context("write to server")?;
-                return Ok(());
+                let Err(e) = written.context("writer task")?.context("write to server") else {
+                    return Ok(());
+                };
+                // A server that ended the session may close before its notice
+                // is read here, so read what it left before calling it a drop.
+                let notice = async {
+                    loop {
+                        if let ServerMsg::Error { code, message, .. } = reader.read_msg().await? {
+                            return Ok::<_, gliff_transport::Error>(server_error(code, message));
+                        }
+                    }
+                };
+                return Err(match tokio::time::timeout(LAST_NOTICE_WAIT, notice).await {
+                    Ok(Ok(notice)) => notice,
+                    _ => e,
+                });
             }
             _ = tokio::time::sleep_until(drain_at),
                 if undelivered.is_some()
@@ -913,12 +972,7 @@ where
                 let _ = out_tx.send((ClientMsg::Pong { t }, Bytes::new()));
             }
             ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } => {}
-            ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
-                return Err(Incompatible(message).into())
-            }
-            ServerMsg::Error { code, message, .. } => {
-                anyhow::bail!("server error {code}: {message}")
-            }
+            ServerMsg::Error { code, message, .. } => return Err(server_error(code, message)),
             ServerMsg::HelloAck { .. } => {}
             other => {
                 if let Ok(clip) = other.into_clipboard() {
@@ -1255,7 +1309,7 @@ mod stream_tests {
 #[cfg(test)]
 mod session_tests {
     use super::*;
-    use gliff_proto::SessionInfo;
+    use gliff_proto::{SessionInfo, ERROR_SETUP, ERROR_VERSION};
     use std::future::Future;
     use std::sync::mpsc::Receiver;
     use std::time::Duration;
@@ -1587,5 +1641,22 @@ mod session_tests {
             assert_eq!((latest.width, latest.argb.len()), (24, 24 * 8 * 4));
         })
         .unwrap();
+    }
+
+    #[test]
+    fn server_error_codes_map_to_statuses() {
+        let status = |code| error_status(server_error(code, "m".into()));
+        assert!(matches!(status(ERROR_VERSION), Status::Incompatible(m) if m == "m"));
+        assert!(matches!(status(ERROR_ENDED_BY_HOST), Status::EndedByHost(m) if m == "m"));
+        assert!(matches!(status(ERROR_SETUP), Status::Error(m) if m == "server error 256: m"));
+    }
+
+    #[test]
+    fn is_legacy_repeat_drops_only_repeated_presses() {
+        let mut held = BTreeSet::new();
+        assert!(!is_legacy_repeat(&mut held, 31, true));
+        assert!(is_legacy_repeat(&mut held, 31, true));
+        assert!(!is_legacy_repeat(&mut held, 31, false));
+        assert!(!is_legacy_repeat(&mut held, 31, true));
     }
 }
