@@ -42,8 +42,10 @@ pub enum ListError {
 }
 
 /// Walk the copied paths. Directories are listed recursively; symlinks inside
-/// them are skipped so a loop cannot run the walk forever. Fails when the
-/// caps are exceeded, so a huge selection is not offered at all rather than
+/// them are skipped so a loop cannot run the walk forever, and so are
+/// sockets, named pipes and devices: they hold no contents to copy, and
+/// opening a pipe blocks until something writes to it. Fails when the caps
+/// are exceeded, so a huge selection is not offered at all rather than
 /// offered in part.
 pub fn list_files(roots: &[PathBuf]) -> Result<LocalFiles, ListError> {
     let mut out = LocalFiles::default();
@@ -53,6 +55,9 @@ pub fn list_files(roots: &[PathBuf]) -> Result<LocalFiles, ListError> {
             .file_name()
             .ok_or_else(|| ListError::NoName(root.clone()))?;
         let meta = std::fs::metadata(root).map_err(|e| ListError::Io(root.clone(), e))?;
+        if !meta.is_dir() && !meta.is_file() {
+            continue;
+        }
         walk(
             root,
             Path::new(name),
@@ -94,7 +99,7 @@ fn walk(
             let ty = entry
                 .file_type()
                 .map_err(|e| ListError::Io(entry.path(), e))?;
-            if ty.is_symlink() {
+            if !ty.is_dir() && !ty.is_file() {
                 continue;
             }
             let size = if ty.is_dir() {
