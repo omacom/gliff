@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -153,17 +153,13 @@ impl Instance {
         self.request_json("monitors all")
     }
 
-    /// The event socket (`.socket2.sock`), which streams `name>>data` lines.
-    pub fn event_socket_path(&self) -> PathBuf {
-        self.dir.join(".socket2.sock")
-    }
-
-    /// Subscribe to Hyprland's events. Reading blocks; run it on a thread.
-    pub fn events(&self) -> Result<Events> {
-        let stream = UnixStream::connect(self.event_socket_path())?;
-        Ok(Events {
-            lines: std::io::BufRead::lines(std::io::BufReader::new(stream)),
-        })
+    /// Removed connectors from Hyprland's event socket. Reading blocks.
+    pub fn monitor_removals(&self) -> Result<impl Iterator<Item = String>> {
+        let stream = UnixStream::connect(self.dir.join(".socket2.sock"))?;
+        Ok(BufReader::new(stream)
+            .lines()
+            .map_while(std::result::Result::ok)
+            .filter_map(|line| removed_monitor(&line).map(str::to_owned)))
     }
 
     /// Run a dispatcher. A legacy (hyprlang) config takes `dispatch <name>
@@ -239,48 +235,13 @@ impl Instance {
     }
 }
 
-/// Hyprland's event stream; see [`Instance::events`]. Ends when Hyprland
-/// closes the socket.
-pub struct Events {
-    lines: std::io::Lines<std::io::BufReader<UnixStream>>,
-}
-
-/// One event: `monitorremoved>>DP-1` is name `monitorremoved`, data `DP-1`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub name: String,
-    pub data: String,
-}
-
-impl Event {
-    pub fn parse(line: &str) -> Option<Event> {
-        let (name, data) = line.split_once(">>")?;
-        Some(Event {
-            name: name.to_owned(),
-            data: data.to_owned(),
-        })
-    }
-
-    /// The connector a monitor removal is about: `monitorremoved>>DP-1`, or
-    /// the second field of `monitorremovedv2>>ID,DP-1,DESCRIPTION`.
-    pub fn removed_monitor(&self) -> Option<&str> {
-        match self.name.as_str() {
-            "monitorremoved" => Some(self.data.as_str()),
-            "monitorremovedv2" => self.data.split(',').nth(1),
-            _ => None,
-        }
-    }
-}
-
-impl Iterator for Events {
-    type Item = Event;
-    fn next(&mut self) -> Option<Event> {
-        loop {
-            let line = self.lines.next()?.ok()?;
-            if let Some(ev) = Event::parse(&line) {
-                return Some(ev);
-            }
-        }
+fn removed_monitor(line: &str) -> Option<&str> {
+    let (name, data) = line.split_once(">>")?;
+    match name {
+        "monitorremoved" => Some(data),
+        // monitorremovedv2>>ID,CONNECTOR,DESCRIPTION
+        "monitorremovedv2" => data.split(',').nth(1),
+        _ => None,
     }
 }
 
@@ -367,13 +328,12 @@ mod tests {
 
     #[test]
     fn monitor_removals_name_their_connector() {
-        let v1 = Event::parse("monitorremoved>>DP-1").unwrap();
-        assert_eq!(v1.removed_monitor(), Some("DP-1"));
-        let v2 = Event::parse("monitorremovedv2>>3,HDMI-A-1,Dell Inc. U2720Q ABC").unwrap();
-        assert_eq!(v2.removed_monitor(), Some("HDMI-A-1"));
-        let added = Event::parse("monitoraddedv2>>3,HDMI-A-1,Dell Inc. U2720Q ABC").unwrap();
-        assert_eq!(added.removed_monitor(), None);
-        assert_eq!(Event::parse("not an event"), None);
+        assert_eq!(removed_monitor("monitorremoved>>DP-1"), Some("DP-1"));
+        let v2 = "monitorremovedv2>>3,HDMI-A-1,Dell Inc. U2720Q ABC";
+        assert_eq!(removed_monitor(v2), Some("HDMI-A-1"));
+        let added = "monitoraddedv2>>3,HDMI-A-1,Dell Inc. U2720Q ABC";
+        assert_eq!(removed_monitor(added), None);
+        assert_eq!(removed_monitor("not an event"), None);
     }
 
     #[test]
