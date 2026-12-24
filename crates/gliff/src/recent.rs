@@ -36,7 +36,13 @@ impl Config {
         match Self::parse(&text) {
             Ok(config) => config,
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "cannot parse config");
+                // Starting empty would let the next save write over the
+                // user's machines; keep their file aside first.
+                let kept = path.with_extension("toml.unreadable");
+                tracing::warn!(path = %path.display(), kept = %kept.display(), error = %e, "cannot parse config");
+                if !kept.exists() {
+                    let _ = std::fs::copy(path, &kept);
+                }
                 Self::default()
             }
         }
@@ -47,7 +53,11 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let text = toml::to_string(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, text)
+        // Write a new file and swap it in, so a crash mid-write never leaves
+        // a half-written config that would read as empty.
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)
     }
 
     fn parse(text: &str) -> Result<Self, toml::de::Error> {
@@ -171,6 +181,21 @@ mod tests {
     fn parse_reads_the_old_recent_machines_key() {
         let c = Config::parse("recent_machines = [\"a\", \"b\"]").unwrap();
         assert_eq!(c.machines, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn an_unreadable_config_is_kept_aside_before_anything_overwrites_it() {
+        let dir = std::env::temp_dir().join(format!("gliff-config-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "machines = [\"user@host\"]\n[[[broken").unwrap();
+        assert_eq!(Config::load(&path), Config::default());
+        Config::default().save(&path).unwrap();
+        let kept = std::fs::read_to_string(dir.join("config.toml.unreadable")).unwrap();
+        assert!(kept.contains("user@host"));
+        assert!(!dir.join("config.toml.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
