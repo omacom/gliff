@@ -129,6 +129,7 @@ where
     .await?;
     tracing::info!(output = %output.name, output.width, output.height, headless = output.is_headless(), "session output ready");
 
+    let mut removed = watch_removal(&instance, &output);
     let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
     let codec = Codec::H264;
     writer
@@ -147,7 +148,6 @@ where
             features: features(),
         })
         .await?;
-    let mut removed = watch_removal(&instance, &output);
     let ladder = Ladder::new(START_LEVEL);
     let start_fps = ladder.level().fps_cap.min(MAX_FPS);
     let fps_cmd = start_fps;
@@ -335,9 +335,9 @@ where
                 ControlFlow::Continue(())
             }
             Ok(()) = &mut removed, if !removed.is_terminated() => break true,
-            ev = cap_rx.recv() => match ev {
-                Some(Incoming::Stopped) if !removed.is_terminated() => break false,
-                ev => session.on_capture(ev)?,
+            ev = cap_rx.recv() => match session.on_capture(ev)? {
+                ControlFlow::Break(()) if !removed.is_terminated() => break false,
+                flow => flow,
             },
             report = write_reports.recv() => {
                 let elapsed = report.context("writer task ended")??;
@@ -392,8 +392,6 @@ where
         {
             tracing::warn!("cannot tell the client its monitor went away");
         }
-    } else {
-        tracing::warn!("capture stopped");
     }
     Ok(())
 }

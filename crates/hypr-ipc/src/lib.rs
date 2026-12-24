@@ -157,9 +157,11 @@ impl Instance {
     pub fn monitor_removals(&self) -> Result<impl Iterator<Item = String>> {
         let stream = UnixStream::connect(self.dir.join(".socket2.sock"))?;
         Ok(BufReader::new(stream)
-            .lines()
+            .split(b'\n')
             .map_while(std::result::Result::ok)
-            .filter_map(|line| removed_monitor(&line).map(str::to_owned)))
+            .filter_map(|line| {
+                removed_monitor(std::str::from_utf8(&line).ok()?).map(str::to_owned)
+            }))
     }
 
     /// Run a dispatcher. A legacy (hyprlang) config takes `dispatch <name>
@@ -334,6 +336,25 @@ mod tests {
         let added = "monitoraddedv2>>3,HDMI-A-1,Dell Inc. U2720Q ABC";
         assert_eq!(removed_monitor(added), None);
         assert_eq!(removed_monitor("not an event"), None);
+    }
+
+    #[test]
+    fn a_non_utf8_event_does_not_end_the_monitor_watch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let instance = Instance {
+            signature: "test".into(),
+            dir: tmp.path().into(),
+        };
+        let listener =
+            std::os::unix::net::UnixListener::bind(tmp.path().join(".socket2.sock")).unwrap();
+        let mut removals = instance.monitor_removals().unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .write_all(b"windowtitle>>\xff\nmonitorremoved>>DP-1\n")
+            .unwrap();
+        drop(socket);
+        assert_eq!(removals.next().as_deref(), Some("DP-1"));
+        assert_eq!(removals.next(), None);
     }
 
     #[test]
