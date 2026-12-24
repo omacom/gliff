@@ -17,8 +17,8 @@ use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
     OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_ENDED_BY_HOST,
-    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, FEATURE_CLIENT_REPEAT,
-    PROTOCOL_VERSION,
+    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SCREEN_GONE, ERROR_SETUP, ERROR_VERSION,
+    FEATURE_CLIENT_REPEAT, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
@@ -146,6 +146,23 @@ where
             features: features(),
         })
         .await?;
+    // A monitor being unplugged, so the loop can let go of the one it serves.
+    let (mon_tx, mut mon_rx) = mpsc::unbounded_channel::<String>();
+    match instance.events() {
+        Ok(events) => {
+            // Blocks on Hyprland's socket; it notices the session is gone at
+            // the next event, and the process exits with the session anyway.
+            std::thread::spawn(move || {
+                for name in events.filter_map(|ev| ev.removed_monitor().map(str::to_owned)) {
+                    if mon_tx.send(name).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Err(e) => tracing::warn!(error = %e, "cannot follow Hyprland's monitor events"),
+    }
+    let mut mon_open = true;
     let ladder = Ladder::new(START_LEVEL);
     let start_fps = ladder.level().fps_cap.min(MAX_FPS);
     let fps_cmd = start_fps;
@@ -332,6 +349,27 @@ where
                 }
                 ControlFlow::Continue(())
             }
+            // Disarmed once Hyprland's event socket closes.
+            removed = mon_rx.recv(), if mon_open => match removed {
+                None => {
+                    mon_open = false;
+                    ControlFlow::Continue(())
+                }
+                Some(name) if !session.output.is_headless() && name == session.output.name => {
+                    // Let go of the monitor's capture at once: Hyprland 0.56
+                    // aborts when a cursor capture outlives its monitor (the
+                    // same reason `ServedOutput` drops it first).
+                    drop(session.output.capturer.take());
+                    drop(session.output.input.take());
+                    tracing::warn!(output = %name, "the mirrored monitor went away; ending the session");
+                    session.writer.send(ServerMsg::error(ERROR_SCREEN_GONE, format!("{name} went away")), Vec::new());
+                    if !session.writer.drain(&mut write_reports, END_NOTICE_TIMEOUT).await {
+                        tracing::warn!("cannot tell the client its monitor went away");
+                    }
+                    ControlFlow::Break(())
+                }
+                Some(_) => ControlFlow::Continue(()),
+            },
             ev = cap_rx.recv() => session.on_capture(ev)?,
             report = write_reports.recv() => {
                 let elapsed = report.context("writer task ended")??;
