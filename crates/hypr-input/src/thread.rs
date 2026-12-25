@@ -12,7 +12,7 @@ use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
+use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
@@ -248,6 +248,29 @@ impl State {
         self.pointer.frame();
     }
 
+    fn bind_output(&mut self, name: &str) -> Result<()> {
+        let (output, info) = self.outputs.find(name)?;
+        let t = now_ms();
+        for b in std::mem::take(&mut self.pressed_buttons) {
+            self.pointer.button(t, b, wl_pointer::ButtonState::Released);
+        }
+        self.pointer.frame();
+        let bound = self.ptr_mgr.create_virtual_pointer_with_output(
+            Some(&self.wl_seat),
+            Some(&output),
+            &self.qh,
+            (),
+        );
+        std::mem::replace(&mut self.pointer, bound).destroy();
+        self.binding = Binding::new(
+            (info.width, info.height, info.scale, info.transform),
+            info.logical_size(),
+        );
+        self.bound = Some(output);
+        tracing::info!(output = %info.name, extent = ?self.binding.extent, "input moved");
+        Ok(())
+    }
+
     /// A `wl_output` burst for the bound output finished. Hyprland (0.56,
     /// and current main) silently stops delivering a bound virtual pointer's
     /// motion after the output's mode changes — the pointer stays frozen
@@ -403,6 +426,9 @@ impl LoopState for State {
                 self.keyboard.modifiers(dep, lat, lock, group);
             }
             InputCmd::SetExtent { width, height } => self.binding.set_extent(width, height),
+            InputCmd::SetOutput { name, done } => {
+                let _ = done.send(self.bind_output(&name));
+            }
             InputCmd::ReleaseAll => self.release_all(),
             InputCmd::Stop => self.stop(),
         }
@@ -420,13 +446,21 @@ impl LoopState for State {
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
     fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: wayland_client::protocol::wl_registry::Event,
+        s: &mut Self,
+        registry: &WlRegistry,
+        e: wayland_client::protocol::wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        use wayland_client::protocol::wl_registry::Event;
+        match e {
+            Event::Global {
+                name, interface, ..
+            } if interface == WlOutput::interface().name => s.outputs.add(registry, name, qh),
+            Event::GlobalRemove { name } => s.outputs.remove(name),
+            _ => {}
+        }
     }
 }
 

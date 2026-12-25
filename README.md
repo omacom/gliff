@@ -87,6 +87,11 @@ remote's own monitors as well, and connecting can turn those monitors back
 on. Anyone at the remote machine can then see the desktop and use its
 keyboard and mouse while you work.
 
+When gliff mirrors a screen of the remote machine, the screen button in the
+header lists the remote's screens and switches the mirrored one without
+reconnecting. The list is read again each time the menu opens, so it shows
+screens plugged in since. A private screen cannot be switched.
+
 Every machine you connect to gets a tab in the title bar. Click a tab to
 connect to that machine, or to switch to it: each connection keeps running
 while you look at another, so switching is instant. Hover a tab for its
