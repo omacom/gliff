@@ -179,6 +179,8 @@ pub enum Side {
 struct Inner {
     out: Outbound,
     side: Side,
+    /// Most bytes in one `Data` message we send.
+    chunk: usize,
     next_id: u32,
     incoming: HashMap<u32, Incoming>,
     outgoing: HashMap<u32, Outgoing>,
@@ -200,10 +202,18 @@ pub struct Transfers {
 
 impl Transfers {
     pub fn new(out: Outbound, side: Side) -> Self {
+        Self::with_chunk(out, side, CHUNK)
+    }
+
+    /// Like [`new`](Self::new), but serve items in chunks of at most `chunk`
+    /// bytes, for a link where a whole [`CHUNK`] would hold up the messages
+    /// behind it for too long.
+    pub fn with_chunk(out: Outbound, side: Side, chunk: usize) -> Self {
         Self {
             inner: Rc::new(RefCell::new(Inner {
                 out,
                 side,
+                chunk: chunk.clamp(1, CHUNK),
                 next_id: match side {
                     Side::Client => 1,
                     Side::Server => 2,
@@ -405,9 +415,17 @@ impl Transfers {
         let window = Rc::new(RefCell::new(SendWindow::default()));
         let credit = Rc::new(Notify::new());
         let transfers = self.clone();
-        let out = self.inner.borrow().out.clone();
+        let (out, chunk) = {
+            let inner = self.inner.borrow();
+            (inner.out.clone(), inner.chunk)
+        };
         let (w, c) = (window.clone(), credit.clone());
         let task = tokio::task::spawn_local(async move {
+            let source = Chunked {
+                source,
+                rest: None,
+                chunk,
+            };
             let result = serve_loop(id, source, out.clone(), w, c).await;
             let still_ours = transfers.inner.borrow_mut().outgoing.remove(&id).is_some();
             if let Err(e) = result {
@@ -457,12 +475,11 @@ impl Transfers {
 
 async fn serve_loop<S: ChunkSource>(
     id: u32,
-    source: S,
+    mut source: Chunked<S>,
     out: Outbound,
     window: Rc<RefCell<SendWindow>>,
     credit: Rc<Notify>,
 ) -> Result<(), TransferError> {
-    let mut source = Chunked { source, rest: None };
     loop {
         while !window.borrow().may_send() {
             tokio::time::timeout(IDLE_TIMEOUT, credit.notified())
@@ -493,10 +510,11 @@ async fn serve_loop<S: ChunkSource>(
     }
 }
 
-/// Splits whatever a source hands over into chunks of at most `CHUNK`.
+/// Splits whatever a source hands over into chunks of at most `chunk`.
 struct Chunked<S> {
     source: S,
     rest: Option<Bytes>,
+    chunk: usize,
 }
 
 impl<S: ChunkSource> Chunked<S> {
@@ -511,8 +529,8 @@ impl<S: ChunkSource> Chunked<S> {
                 }
             },
         };
-        if b.len() > CHUNK {
-            self.rest = Some(b.split_off(CHUNK));
+        if b.len() > self.chunk {
+            self.rest = Some(b.split_off(self.chunk));
         }
         Ok(Some(b))
     }
@@ -651,6 +669,41 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(collect.await.unwrap(), data);
+        });
+    }
+
+    #[test]
+    fn a_smaller_chunk_bounds_what_is_sent_and_unacked() {
+        run(async {
+            const SMALL: usize = CHUNK / 4;
+            let (out, mut rx) = outbound_channel();
+            let engine = Transfers::with_chunk(out, Side::Client, SMALL);
+            let data: Vec<u8> = (0..CHUNK * 2 + 5).map(|i| (i % 251) as u8).collect();
+            engine.serve(2, ReadSource(Cursor::new(data.clone())));
+            let mut got = Vec::new();
+            let mut unacked = 0;
+            loop {
+                let next = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+                let Ok(next) = next else {
+                    // It waits for us only once the window is full.
+                    assert_eq!(unacked, WINDOW);
+                    unacked = 0;
+                    let received = got.len() as u64;
+                    engine.on_msg(ClipboardMsg::Ack { id: 2, received }, Bytes::new());
+                    continue;
+                };
+                let Some((ClipboardMsg::Data { offset, done, .. }, bytes)) = next else {
+                    panic!("unexpected {next:?}");
+                };
+                assert!(bytes.len() <= SMALL, "{} bytes", bytes.len());
+                assert_eq!(offset, got.len() as u64);
+                got.extend_from_slice(&bytes);
+                unacked += 1;
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(got, data);
         });
     }
 
