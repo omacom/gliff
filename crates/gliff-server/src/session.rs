@@ -67,7 +67,7 @@ enum Incoming {
     Error(String),
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -381,7 +381,7 @@ where
 }
 
 /// Read the client's Hello and check its protocol version.
-async fn handshake<R, W>(
+pub(crate) async fn handshake<R, W>(
     reader: &mut Framed<R>,
     writer: &mut Framed<W>,
 ) -> Result<(String, ClientCaps)>
@@ -404,7 +404,7 @@ where
     }
 }
 
-fn ended_by_host() -> ServerMsg {
+pub(crate) fn ended_by_host() -> ServerMsg {
     ServerMsg::error(ERROR_ENDED_BY_HOST, "The host ended the session")
 }
 
@@ -412,7 +412,7 @@ fn ended_by_host() -> ServerMsg {
 /// session cannot start when the step failed; otherwise all the client sees
 /// is the connection closing. A signal that arrived during setup is the
 /// reason given, so the client does not reconnect.
-async fn report_setup<T, W, S>(
+pub(crate) async fn report_setup<T, W, S>(
     writer: &mut Framed<W>,
     shutdown: Pin<&mut S>,
     step: Result<T>,
@@ -564,7 +564,7 @@ const REFINE_EVERY: Duration = Duration::from_millis(200);
 const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
 /// How long a session the host ends waits for the client to take the notice,
 /// so a dead link cannot hold the exit.
-const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;
@@ -685,6 +685,8 @@ impl Session {
                 self.inject(InputCmd::SetKeymap(keymap))
             }
             ClientMsg::Keymap { .. } => {}
+            // Only `--control` lists the feature that sends it.
+            ClientMsg::KeyboardLocks { .. } => {}
             ClientMsg::Locks { caps, num } => {
                 tracing::debug!(caps, num, "client locks");
                 self.inject(InputCmd::SetLocks { caps, num })
