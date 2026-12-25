@@ -45,6 +45,10 @@ pub const FEATURE_LOCK_STATE: &str = "lock-state";
 /// `ClientMsg::Key { pressed: true }` for an already-held keycode.
 pub const FEATURE_CLIENT_REPEAT: &str = "client-repeat";
 
+/// Request cursor pixels inside video instead of separate cursor messages.
+/// Listed by clients that need this mode and servers that can provide it.
+pub const FEATURE_CURSOR_IN_VIDEO: &str = "cursor-in-video";
+
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
 }
