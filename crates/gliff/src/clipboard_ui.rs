@@ -870,7 +870,10 @@ mod tests {
             use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
             let (out, mut wire) = outbound_channel();
             let (status_tx, _status_rx) = std::sync::mpsc::channel();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
+            let bridge = Bridge::new(
+                Transfers::new(out, Side::Client),
+                crate::net::StatusSender::unwatched(status_tx),
+            );
             let mut serial = None;
             for msg in a_msgs {
                 let is_offer = matches!(msg, ToWorker::LocalOffer { .. });

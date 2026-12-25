@@ -199,9 +199,11 @@ Every crate with `unsafe` documents the safety requirements at each block.
   below a fifth of the frame budget), so a picture that arrived soft under
   a low starting budget converges to sharp.
 
-- **Threading.** Each pipeline lives on one thread: the server loop and the
-  client decode worker are current-thread tokio runtimes that own their
-  `gliff-vk` objects. Capture and input each own a Wayland connection on their
+- **Threading.** Each pipeline lives on one thread. The server loop is a
+  current-thread tokio runtime that owns its `gliff-vk` objects. The client's
+  network worker is another, and it hands video to a decode thread that owns
+  the client's `gliff-vk` objects. When that thread falls behind, the worker
+  stops reading the socket. Capture and input each own a Wayland connection on their
   own calloop thread and talk to the async side through channels; the capture
   thread hands the whole `CapturedFrame` (its dmabuf) to the encoder, which
   releases the ring slot when the encode has finished. On both peers, reads and

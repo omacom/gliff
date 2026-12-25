@@ -1,14 +1,15 @@
-//! The client's network and decode worker: connect (TCP or ssh), run the
-//! protocol, decode the streams on the GPU, and hand finished display frames
-//! (dmabufs) to the GTK thread. Input commands flow the other way.
+//! The client's network worker and decode thread: connect (TCP or ssh), run
+//! the protocol, decode the streams on the GPU, and hand finished display
+//! frames (dmabufs) to the GTK thread. Input commands flow the other way.
 //!
-//! The Vulkan objects live entirely on this worker thread; only dmabuf fds
+//! The Vulkan objects live entirely on the decode thread; only dmabuf fds
 //! and plain values cross to the GTK thread.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
-use std::sync::mpsc::{Sender as StdSender, SyncSender};
+use std::sync::mpsc::Sender as StdSender;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use bytes::Bytes;
@@ -24,7 +25,8 @@ use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
 use gliff_transport::{spawn_ssh, Framed, SshTarget};
 use gliff_vk::{Decoder, DisplayFrame, Gpu};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::Notify;
 
 use crate::clipboard::{Bridge, ToWorker};
 use crate::keymap::{Keymap, FIRST_KEYMAP_WAIT};
@@ -62,6 +64,63 @@ pub struct Picture {
     pub view: (u32, u32),
     /// Effective stream scale x1000 for pointer mapping.
     pub scale_milli: u32,
+}
+
+/// Latest-wins frame handoff from the decode thread to the GTK main loop.
+/// Overwriting an untaken frame immediately returns its dmabuf to the decoder
+/// ring and wakes the UI without polling.
+#[derive(Clone)]
+pub struct LatestPicture {
+    slot: Arc<Mutex<Option<Picture>>>,
+    wake: Arc<Notify>,
+}
+
+impl LatestPicture {
+    pub fn new(wake: Arc<Notify>) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(None)),
+            wake,
+        }
+    }
+
+    pub fn put(&self, picture: Picture) {
+        {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(picture);
+        }
+        self.wake.notify_one();
+    }
+
+    pub fn take(&self) -> Option<Picture> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+/// Status channel sender that wakes the GTK main loop on every status event.
+#[derive(Clone)]
+pub struct StatusSender {
+    tx: StdSender<Status>,
+    wake: Arc<Notify>,
+}
+
+impl StatusSender {
+    pub fn new(tx: StdSender<Status>, wake: Arc<Notify>) -> Self {
+        Self { tx, wake }
+    }
+
+    #[cfg(test)]
+    pub fn unwatched(tx: StdSender<Status>) -> Self {
+        Self {
+            tx,
+            wake: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn send(&self, status: Status) -> Result<(), std::sync::mpsc::SendError<Status>> {
+        let res = self.tx.send(status);
+        self.wake.notify_one();
+        res
+    }
 }
 
 /// Status/telemetry the worker reports to the UI. Pointer-mapping geometry
@@ -176,7 +235,7 @@ impl LatestCursor {
 
 /// Hand `shape` to the UI through `slot`, sending a notice only when none
 /// is pending already.
-fn offer_cursor(slot: &LatestCursor, shape: CursorShape, status: &StdSender<Status>) {
+fn offer_cursor(slot: &LatestCursor, shape: CursorShape, status: &StatusSender) {
     if slot.put(shape) {
         let _ = status.send(Status::Cursor(slot.clone()));
     }
@@ -334,10 +393,9 @@ pub enum Frame {
 pub struct Worker {
     pub endpoint: Endpoint,
     pub video: VideoMode,
-    /// Bounded so a stalled UI thread cannot make the decoder buffer frames
-    /// without limit; when full, the newest frame is dropped (latest-wins).
-    pub frames: SyncSender<Picture>,
-    pub status: StdSender<Status>,
+    /// Latest-wins picture handoff to the UI thread, waking GTK immediately.
+    pub frames: LatestPicture,
+    pub status: StatusSender,
     pub input: UnboundedReceiver<ToWorker>,
     pub keymap: Keymap,
 }
@@ -471,6 +529,45 @@ fn tier_label(pipeline: Option<VideoPipeline>, decoder: &VideoDecoder) -> String
     format!("{server}→{}", decoder.label())
 }
 
+/// The actual decode device name for logs, reflecting CPU fallback when GPU
+/// decoder creation fails.
+fn decode_device(gpu: &Option<Arc<Gpu>>, decoder: &VideoDecoder) -> String {
+    match decoder {
+        VideoDecoder::Gpu(_) => gpu.as_ref().map_or("gpu", |g| g.name.as_str()).to_owned(),
+        VideoDecoder::Cpu(_) => "cpu".to_owned(),
+    }
+}
+
+/// Local bounds on queued video frames waiting for the decode thread, so a
+/// misbehaving peer sending faster than we decode cannot grow client memory
+/// without limit.
+const MAX_DECODE_QUEUE_FRAMES: usize = 32;
+const MAX_DECODE_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct DecodeQueueBudget {
+    frames: usize,
+    bytes: usize,
+}
+
+impl DecodeQueueBudget {
+    /// False while the socket must not be read, so TCP backpressure holds
+    /// the sender.
+    fn has_room(&self) -> bool {
+        self.frames < MAX_DECODE_QUEUE_FRAMES && self.bytes < MAX_DECODE_QUEUE_BYTES
+    }
+
+    fn push(&mut self, payload_bytes: usize) {
+        self.frames += 1;
+        self.bytes = self.bytes.saturating_add(payload_bytes);
+    }
+
+    fn release(&mut self, payload_bytes: usize) {
+        self.frames = self.frames.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(payload_bytes);
+    }
+}
+
 /// Track held keys for an older server without `client-repeat`, returning true
 /// for auto-repeat presses that should be dropped.
 fn is_legacy_repeat(held_keys: &mut BTreeSet<u32>, keycode: u32, pressed: bool) -> bool {
@@ -482,12 +579,263 @@ fn is_legacy_repeat(held_keys: &mut BTreeSet<u32>, keycode: u32, pressed: bool) 
     }
 }
 
+enum DecodeCmd {
+    Configure {
+        cfg: Config,
+        pipeline: Option<VideoPipeline>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<(String, String)>>,
+    },
+    Frame {
+        frame_id: u64,
+        main: Bytes,
+        aux: Bytes,
+        geometry: Geometry,
+    },
+    Zoom(u32),
+    IdleDrain,
+}
+
+enum DecodeResult {
+    Ack {
+        frame_id: u64,
+        dec_ms: f32,
+        bytes: u64,
+        produced_picture: bool,
+    },
+    RequestKeyframe,
+}
+
+/// Dedicated decode thread: owns the VA-API / Vulkan / OpenH264 decoder so
+/// the async socket loop never stalls behind GPU or CPU decode.
+fn decode_worker(
+    gpu: Option<Arc<Gpu>>,
+    cmds: std::sync::mpsc::Receiver<DecodeCmd>,
+    frames: LatestPicture,
+    results: UnboundedSender<DecodeResult>,
+) {
+    let mut decoder: Option<VideoDecoder> = None;
+    let mut cfg: Option<Config> = None;
+    let mut zoom = Zoom::new();
+    let pool = gliff_sw::PixelPool::default();
+    let mut in_decoder: VecDeque<Geometry> = VecDeque::new();
+    let mut last_gpu_geometry: Option<Geometry> = None;
+    let mut logged_first = false;
+
+    while let Ok(cmd) = cmds.recv() {
+        match cmd {
+            DecodeCmd::Configure {
+                cfg: next,
+                pipeline,
+                reply,
+            } => {
+                let rebuild = match &mut cfg {
+                    Some(current) => current.update(next, &mut zoom),
+                    None => {
+                        cfg = Some(next);
+                        true
+                    }
+                };
+                if rebuild {
+                    match new_decoder(&gpu, next.chroma, next.stream.0, next.stream.1) {
+                        Ok(d) => {
+                            let label = tier_label(pipeline, &d);
+                            let device = decode_device(&gpu, &d);
+                            decoder = Some(d);
+                            in_decoder.clear();
+                            let _ = reply.send(Ok((label, device)));
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            return;
+                        }
+                    }
+                } else {
+                    let info = decoder
+                        .as_ref()
+                        .map(|d| (tier_label(pipeline, d), decode_device(&gpu, d)))
+                        .unwrap_or_default();
+                    let _ = reply.send(Ok(info));
+                }
+            }
+            DecodeCmd::Frame {
+                frame_id,
+                main,
+                aux,
+                geometry,
+            } => {
+                let (Some(dec), Some(cur_cfg)) = (decoder.as_mut(), cfg) else {
+                    continue;
+                };
+                let bytes = (main.len() + aux.len()) as u64;
+                in_decoder.push_back(geometry);
+                let t0 = Instant::now();
+                let decoded = match dec {
+                    VideoDecoder::Gpu(d) => {
+                        if let Some(Err(e)) = zoom.sync_gpu(d.as_mut(), cur_cfg.stream) {
+                            tracing::warn!(error = %e, "could not change the output zoom");
+                        }
+                        d.decode(&main, &aux)
+                            .map(|f| f.map(Frame::Dmabuf))
+                            .map_err(anyhow::Error::from)
+                    }
+                    VideoDecoder::Cpu(d) => d
+                        .decode(&main, &aux)
+                        .map(|f| f.map(|f| Frame::Bgra(zoom.cpu_frame(f, &pool))))
+                        .map_err(anyhow::Error::from),
+                };
+                let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                match decoded {
+                    Ok(Some(frame)) => {
+                        if !logged_first {
+                            tracing::info!("first frame decoded");
+                            logged_first = true;
+                        }
+                        let (stream, pic_view, pic_scale) =
+                            in_decoder.pop_front().unwrap_or(geometry);
+                        if matches!(frame, Frame::Dmabuf(_)) {
+                            last_gpu_geometry = Some((stream, pic_view, pic_scale));
+                        }
+                        frames.put(Picture {
+                            frame,
+                            stream,
+                            view: pic_view,
+                            scale_milli: pic_scale,
+                        });
+                        let _ = results.send(DecodeResult::Ack {
+                            frame_id,
+                            dec_ms,
+                            bytes,
+                            produced_picture: true,
+                        });
+                    }
+                    Ok(None) => {
+                        if matches!(dec, VideoDecoder::Gpu(_)) {
+                            in_decoder.pop_front();
+                        }
+                        let _ = results.send(DecodeResult::Ack {
+                            frame_id,
+                            dec_ms,
+                            bytes,
+                            produced_picture: false,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "decode error; requesting keyframe");
+                        in_decoder.clear();
+                        let _ = results.send(DecodeResult::Ack {
+                            frame_id,
+                            dec_ms,
+                            bytes,
+                            produced_picture: false,
+                        });
+                        let _ = results.send(DecodeResult::RequestKeyframe);
+                    }
+                }
+            }
+            DecodeCmd::Zoom(z) => {
+                if !zoom.want(z) {
+                    continue;
+                }
+                let (Some(dec), Some(cur_cfg)) = (decoder.as_mut(), cfg) else {
+                    continue;
+                };
+                match dec {
+                    VideoDecoder::Gpu(d) => match zoom.sync_gpu(d.as_mut(), cur_cfg.stream) {
+                        None => {}
+                        Some(set) => match set.and_then(|_| d.redraw()) {
+                            Ok(Some(frame)) => {
+                                tracing::info!(zoom = d.zoom(), "decoder output zoom");
+                                let (stream, view, scale_milli) =
+                                    last_gpu_geometry.unwrap_or(cur_cfg.geometry());
+                                frames.put(Picture {
+                                    frame: Frame::Dmabuf(frame),
+                                    stream,
+                                    view,
+                                    scale_milli,
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                tracing::warn!(error = %e, "could not change the output zoom");
+                            }
+                        },
+                    },
+                    VideoDecoder::Cpu(_) => {
+                        let _ = results.send(DecodeResult::RequestKeyframe);
+                    }
+                }
+            }
+            DecodeCmd::IdleDrain => {
+                let (Some(VideoDecoder::Cpu(d)), Some(cur_cfg)) = (decoder.as_mut(), cfg) else {
+                    continue;
+                };
+                if !d.has_pending() {
+                    continue;
+                }
+                match d.flush() {
+                    Ok(Some(f)) => {
+                        let (stream, view, scale_milli) =
+                            in_decoder.pop_front().unwrap_or(cur_cfg.geometry());
+                        frames.put(Picture {
+                            frame: Frame::Bgra(zoom.cpu_frame(f, &pool)),
+                            stream,
+                            view,
+                            scale_milli,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "idle drain failed; requesting keyframe");
+                        in_decoder.clear();
+                        let _ = results.send(DecodeResult::RequestKeyframe);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Write outbound messages while coalescing consecutive `PointerMotion`
+/// events so high-rate mice never queue stale coordinates behind slow links.
+/// Ordering against buttons, keys, scroll, acks, and clipboard is preserved.
+async fn write_outbound<W: AsyncWrite + Unpin>(
+    writer: &mut Framed<W>,
+    out_rx: &mut UnboundedReceiver<(ClientMsg, Bytes)>,
+) -> Result<(), gliff_transport::Error> {
+    let mut deferred: Option<(ClientMsg, Bytes)> = None;
+    loop {
+        let next = match deferred.take() {
+            Some(item) => item,
+            None => match out_rx.recv().await {
+                Some(item) => item,
+                None => return Ok(()),
+            },
+        };
+        let (mut msg, payload) = next;
+        if matches!(msg, ClientMsg::PointerMotion { .. }) && payload.is_empty() {
+            while let Ok((queued, queued_payload)) = out_rx.try_recv() {
+                if matches!(queued, ClientMsg::PointerMotion { .. }) && queued_payload.is_empty() {
+                    msg = queued;
+                } else {
+                    deferred = Some((queued, queued_payload));
+                    break;
+                }
+            }
+        }
+        if payload.is_empty() {
+            writer.write_msg(&msg).await?;
+        } else {
+            writer.write_msg_with_payloads(&msg, &[&payload]).await?;
+        }
+    }
+}
+
 async fn session<R, W>(
     rd: R,
     wr: W,
     video: VideoMode,
-    frames: SyncSender<Picture>,
-    status: StdSender<Status>,
+    frames: LatestPicture,
+    status: StatusSender,
     mut input: UnboundedReceiver<ToWorker>,
     mut keymap: Keymap,
 ) -> anyhow::Result<()>
@@ -577,8 +925,25 @@ where
             other => anyhow::bail!("unexpected message before StreamConfig: {other:?}"),
         }
     };
-    let mut decoder = new_decoder(&gpu, cfg.chroma, cfg.stream.0, cfg.stream.1)?;
-    let mut video_label = tier_label(pipeline, &decoder);
+
+    let (decode_tx, decode_rx) = std::sync::mpsc::channel::<DecodeCmd>();
+    let (decode_res_tx, mut decode_res_rx) = unbounded_channel::<DecodeResult>();
+    std::thread::Builder::new()
+        .name("gliff-decode".into())
+        .spawn(move || decode_worker(gpu, decode_rx, frames, decode_res_tx))
+        .context("spawn decode thread")?;
+
+    let (cfg_tx, cfg_rx) = tokio::sync::oneshot::channel();
+    decode_tx
+        .send(DecodeCmd::Configure {
+            cfg,
+            pipeline,
+            reply: cfg_tx,
+        })
+        .map_err(|_| anyhow::anyhow!("decode thread exited"))?;
+    let (mut video_label, decode_on) = cfg_rx
+        .await
+        .map_err(|_| anyhow::anyhow!("decode thread exited"))??;
     let _ = status.send(Status::Connected {
         video: video_label.clone(),
         view_width: cfg.view.0,
@@ -586,28 +951,15 @@ where
         fps_cap: cfg.fps_cap,
         headless,
     });
-    let decode_on = match (&decoder, &gpu) {
-        (VideoDecoder::Gpu(_), Some(g)) => g.name.as_str(),
-        _ => "cpu",
-    };
     let ((width, height), scale_milli) = (cfg.stream, cfg.scale_milli);
-    tracing::info!(width, height, scale_milli, decode_on, video = %video_label, "connected");
-    let mut logged_first = false;
+    tracing::info!(width, height, scale_milli, decode_on = %decode_on, video = %video_label, "connected");
 
     // Writes run on their own task, fed by `out_tx`, so reads (draining video)
     // never block on a write and the two peers cannot deadlock. Both the reader
     // loop (acks, keyframe requests) and the UI thread (input) feed `out_tx`.
     let (out_tx, mut out_rx) = unbounded_channel::<(ClientMsg, Bytes)>();
-    let mut writes = tokio::task::spawn_local(async move {
-        while let Some((m, payload)) = out_rx.recv().await {
-            if payload.is_empty() {
-                writer.write_msg(&m).await?;
-            } else {
-                writer.write_msg_with_payloads(&m, &[&payload]).await?;
-            }
-        }
-        Ok::<(), gliff_transport::Error>(())
-    });
+    let mut writes =
+        tokio::task::spawn_local(async move { write_outbound(&mut writer, &mut out_rx).await });
     // Clipboard transfers write through the same channel, in chunks.
     let (clip_out_tx, mut clip_out_rx) = outbound_channel();
     let clipboard = Rc::new(Bridge::new(
@@ -630,8 +982,8 @@ where
     // ssh child. Keymap changes share the task and go first, so a key from
     // a newly used keyboard never reaches the server ahead of its keymap.
     let (ui_gone_tx, mut ui_gone) = tokio::sync::oneshot::channel::<()>();
-    // Display pixels per stream pixel the UI wants; the main loop applies it.
-    let (zoom_tx, mut zoom_rx) = unbounded_channel::<u32>();
+    // Display pixels per stream pixel the UI wants; forwarded to the decode thread.
+    let decode_zoom = decode_tx.clone();
     {
         let out_tx = out_tx.clone();
         let clipboard = clipboard.clone();
@@ -660,7 +1012,7 @@ where
                         }
                         Some(ToWorker::Send(m)) => m,
                         Some(ToWorker::Zoom(z)) => {
-                            let _ = zoom_tx.send(z);
+                            let _ = decode_zoom.send(DecodeCmd::Zoom(z));
                             continue;
                         }
                         Some(other) => {
@@ -681,76 +1033,61 @@ where
     let mut frames_since = 0u32;
     let mut bytes_since = 0u64;
     let mut decode_ms_acc = 0f32;
-    let mut last_report = std::time::Instant::now();
+    let mut last_report = Instant::now();
+    let mut decode_budget = DecodeQueueBudget::default();
 
-    // The CPU decoder holds the newest picture of a High-profile
-    // (GPU-encoded) stream until the next access unit arrives. When no video
-    // frame has arrived for a while, drain it so the screen shows the latest
-    // state. The deadline follows video frames only — cursor and other
-    // messages must not postpone it — and a frame the full UI channel
-    // rejected is retried at the same cadence.
-    const IDLE_DRAIN: std::time::Duration = std::time::Duration::from_millis(150);
+    const IDLE_DRAIN: Duration = Duration::from_millis(150);
     let mut drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
-    let mut undelivered: Option<Picture> = None;
-    // Geometry of the access units inside the decoder, oldest first. The CPU
-    // decoder returns the PREVIOUS access unit's picture, and a scale-only
-    // config can land in between: a picture must carry the geometry of the
-    // config it was encoded under, not whatever is current when it emerges.
-    let mut in_decoder: std::collections::VecDeque<Geometry> = std::collections::VecDeque::new();
-    let mut zoom = Zoom::new();
+    let mut drain_pending = false;
     let cursor = LatestCursor::default();
-    let pool = gliff_sw::PixelPool::default();
-    // Geometry of the picture the GPU decoder holds, for a redraw: a
-    // geometry-only StreamConfig may have moved `view` on since.
-    let mut last_gpu_geometry: Option<Geometry> = None;
+
     loop {
         let read = tokio::select! {
-            read = reader.read_msg::<ServerMsg>() => read,
+            read = reader.read_msg::<ServerMsg>(), if decode_budget.has_room() => read,
             // Only the UI closing ends it here: the input task also drops its
             // sender when a write fails, which the writes arm reports.
             Ok(()) = &mut ui_gone, if !ui_gone.is_terminated() => return Ok(()),
-            Some(z) = zoom_rx.recv() => {
-                if !zoom.want(z) {
-                    continue;
-                }
-                // A still screen sends no frame, so redraw the last picture
-                // at the new zoom now. The CPU tier has no copy to redraw
-                // and asks for a keyframe instead.
-                let redrawn = match &mut decoder {
-                    VideoDecoder::Gpu(d) => match zoom.sync_gpu(d.as_mut(), cfg.stream) {
-                        None => None,
-                        Some(set) => match set.and_then(|_| d.redraw()) {
-                            Ok(frame) => {
-                                tracing::info!(zoom = d.zoom(), "decoder output zoom");
-                                frame.map(Frame::Dmabuf)
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "could not change the output zoom");
-                                None
-                            }
-                        },
-                    },
-                    VideoDecoder::Cpu(_) => {
-                        let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
-                        None
-                    }
-                };
-                if let Some(frame) = redrawn {
-                    let (stream, view, scale_milli) =
-                        last_gpu_geometry.unwrap_or(cfg.geometry());
-                    let picture = Picture {
-                        frame,
-                        stream,
-                        view,
-                        scale_milli,
-                    };
-                    // The redraw supersedes any older frame still waiting.
-                    match frames.try_send(picture) {
-                        Ok(()) => undelivered = None,
-                        Err(std::sync::mpsc::TrySendError::Full(picture)) => {
-                            undelivered = Some(picture)
+            Some(res) = decode_res_rx.recv() => {
+                match res {
+                    DecodeResult::Ack {
+                        frame_id,
+                        dec_ms,
+                        bytes,
+                        produced_picture,
+                    } => {
+                        decode_budget.release(bytes as usize);
+                        let _ = out_tx.send((
+                            ClientMsg::FrameAck {
+                                frame_id,
+                                decoded_at_ms: now_ms(),
+                            },
+                            Bytes::new(),
+                        ));
+                        bytes_since += bytes;
+                        if produced_picture {
+                            frames_since += 1;
+                            decode_ms_acc += dec_ms;
                         }
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+                        if last_report.elapsed().as_secs_f32() >= 1.0 {
+                            let secs = last_report.elapsed().as_secs_f32();
+                            let _ = status.send(Status::Stats {
+                                fps: frames_since as f32 / secs,
+                                mbit: bytes_since as f32 * 8.0 / 1_000_000.0 / secs,
+                                decode_ms: if frames_since > 0 {
+                                    decode_ms_acc / frames_since as f32
+                                } else {
+                                    0.0
+                                },
+                                video: video_label.clone(),
+                            });
+                            frames_since = 0;
+                            bytes_since = 0;
+                            decode_ms_acc = 0.0;
+                            last_report = Instant::now();
+                        }
+                    }
+                    DecodeResult::RequestKeyframe => {
+                        let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
                     }
                 }
                 continue;
@@ -773,45 +1110,9 @@ where
                     _ => e,
                 });
             }
-            _ = tokio::time::sleep_until(drain_at),
-                if undelivered.is_some()
-                    || matches!(&decoder, VideoDecoder::Cpu(d) if d.has_pending()) =>
-            {
-                drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
-                let picture = match undelivered.take() {
-                    Some(picture) => Some(picture),
-                    None => match &mut decoder {
-                        VideoDecoder::Cpu(d) => match d.flush() {
-                            Ok(frame) => frame.map(|f| {
-                                let (stream, view, scale_milli) = in_decoder
-                                    .pop_front()
-                                    .unwrap_or(cfg.geometry());
-                                Picture {
-                                    frame: Frame::Bgra(zoom.cpu_frame(f, &pool)),
-                                    stream,
-                                    view,
-                                    scale_milli,
-                                }
-                            }),
-                            Err(e) => {
-                                // As for a decode error: the picture is
-                                // gone, and so is its geometry entry.
-                                tracing::warn!(error = %e, "idle drain failed; requesting keyframe");
-                                in_decoder.clear();
-                                let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
-                                None
-                            }
-                        },
-                        VideoDecoder::Gpu(_) => None,
-                    },
-                };
-                if let Some(picture) = picture {
-                    if let Err(std::sync::mpsc::TrySendError::Full(picture)) =
-                        frames.try_send(picture)
-                    {
-                        undelivered = Some(picture);
-                    }
-                }
+            _ = tokio::time::sleep_until(drain_at), if drain_pending => {
+                drain_pending = false;
+                let _ = decode_tx.send(DecodeCmd::IdleDrain);
                 continue;
             }
         };
@@ -832,82 +1133,21 @@ where
                 let aux = if aux_len > 0 {
                     reader.read_payload(aux_len).await?
                 } else {
-                    bytes::Bytes::new()
+                    Bytes::new()
                 };
-                bytes_since += (data_len + aux_len) as u64;
+                let payload_bytes = main.len() + aux.len();
+                decode_budget.push(payload_bytes);
                 drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
-                in_decoder.push_back(cfg.geometry());
-                let t0 = std::time::Instant::now();
-                let decoded = match &mut decoder {
-                    VideoDecoder::Gpu(d) => {
-                        if let Some(Err(e)) = zoom.sync_gpu(d.as_mut(), cfg.stream) {
-                            tracing::warn!(error = %e, "could not change the output zoom");
-                        }
-                        d.decode(&main, &aux)
-                            .map(|f| f.map(Frame::Dmabuf))
-                            .map_err(anyhow::Error::from)
-                    }
-                    VideoDecoder::Cpu(d) => d
-                        .decode(&main, &aux)
-                        .map(|f| f.map(|f| Frame::Bgra(zoom.cpu_frame(f, &pool))))
-                        .map_err(anyhow::Error::from),
-                };
-                let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                // Ack immediately so the server keeps pacing.
-                let _ = out_tx.send((
-                    ClientMsg::FrameAck {
-                        frame_id,
-                        decoded_at_ms: now_ms(),
-                    },
-                    Bytes::new(),
-                ));
-                match decoded {
-                    Ok(Some(frame)) => {
-                        if !logged_first {
-                            tracing::info!("first frame decoded");
-                            logged_first = true;
-                        }
-                        // Latest-wins: a frame the full UI channel rejects
-                        // waits in `undelivered` (superseding any drained
-                        // one) and is retried at the drain cadence. The
-                        // geometry travels with the frame, taken from the
-                        // access unit that produced this picture (the GPU
-                        // decoder returns the one just fed; the CPU decoder
-                        // returns the previous one).
-                        let (stream, pic_view, pic_scale) =
-                            in_decoder.pop_front().unwrap_or(cfg.geometry());
-                        if matches!(frame, Frame::Dmabuf(_)) {
-                            last_gpu_geometry = Some((stream, pic_view, pic_scale));
-                        }
-                        let picture = Picture {
-                            frame,
-                            stream,
-                            view: pic_view,
-                            scale_milli: pic_scale,
-                        };
-                        match frames.try_send(picture) {
-                            Ok(()) => undelivered = None,
-                            Err(std::sync::mpsc::TrySendError::Full(picture)) => {
-                                undelivered = Some(picture)
-                            }
-                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
-                        }
-                        frames_since += 1;
-                        decode_ms_acc += dec_ms;
-                    }
-                    Ok(None) => {
-                        // The GPU decoder never buffers across calls: no
-                        // picture means this access unit produced none, so
-                        // its geometry entry goes with it. The CPU decoder
-                        // holds it (drained later or by the next decode).
-                        if matches!(decoder, VideoDecoder::Gpu(_)) {
-                            in_decoder.pop_front();
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "decode error; requesting keyframe");
-                        in_decoder.clear();
-                        let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
+                drain_pending = true;
+                match decode_tx.send(DecodeCmd::Frame {
+                    frame_id,
+                    main,
+                    aux,
+                    geometry: cfg.geometry(),
+                }) {
+                    Ok(()) => {}
+                    Err(_) => {
+                        anyhow::bail!("decode thread exited");
                     }
                 }
             }
@@ -929,15 +1169,21 @@ where
                     (view_width, view_height),
                     fps_cap,
                 )?;
-                // A pace-only change (fps cap) must not reset the decoder;
-                // a coded-stream change does, and drops the frame waiting
-                // for the UI with it.
-                if cfg.update(next, &mut zoom) {
-                    decoder = new_decoder(&gpu, chroma, width, height)?;
-                    undelivered = None;
-                    in_decoder.clear();
+                cfg = next;
+                let (cfg_tx, cfg_rx) = tokio::sync::oneshot::channel();
+                match decode_tx.send(DecodeCmd::Configure {
+                    cfg: next,
+                    pipeline,
+                    reply: cfg_tx,
+                }) {
+                    Ok(()) => {}
+                    Err(_) => {
+                        anyhow::bail!("decode thread exited");
+                    }
                 }
-                video_label = tier_label(pipeline, &decoder);
+                (video_label, _) = cfg_rx
+                    .await
+                    .map_err(|_| anyhow::anyhow!("decode thread exited"))??;
                 let _ = status.send(Status::Connected {
                     video: video_label.clone(),
                     view_width,
@@ -979,23 +1225,6 @@ where
                     clipboard.on_peer_msg(clip, payload);
                 }
             }
-        }
-        if last_report.elapsed().as_secs_f32() >= 1.0 {
-            let secs = last_report.elapsed().as_secs_f32();
-            let _ = status.send(Status::Stats {
-                fps: frames_since as f32 / secs,
-                mbit: bytes_since as f32 * 8.0 / 1_000_000.0 / secs,
-                decode_ms: if frames_since > 0 {
-                    decode_ms_acc / frames_since as f32
-                } else {
-                    0.0
-                },
-                video: video_label.clone(),
-            });
-            frames_since = 0;
-            bytes_since = 0;
-            decode_ms_acc = 0.0;
-            last_report = std::time::Instant::now();
         }
     }
     Ok(())
@@ -1239,6 +1468,7 @@ mod stream_tests {
     #[test]
     fn cursor_notices_coalesce_to_the_latest_shape() {
         let (tx, rx) = std::sync::mpsc::channel();
+        let tx = StatusSender::unwatched(tx);
         let slot = LatestCursor::default();
         for width in 1..=3 {
             offer_cursor(&slot, shape(width), &tx);
@@ -1314,7 +1544,7 @@ mod session_tests {
         wr: Framed<WriteHalf<DuplexStream>>,
         status: Receiver<Status>,
         input: UnboundedSender<ToWorker>,
-        frames: Receiver<Picture>,
+        frames: LatestPicture,
         _keymap: tokio::sync::watch::Sender<String>,
     }
 
@@ -1388,7 +1618,8 @@ mod session_tests {
             let (client, end) = tokio::io::duplex(1 << 20);
             let (crd, cwr) = tokio::io::split(client);
             let (srd, swr) = tokio::io::split(end);
-            let (frames_tx, frames_rx) = std::sync::mpsc::sync_channel(2);
+            let wake = Arc::new(Notify::new());
+            let frames = LatestPicture::new(wake.clone());
             let (status_tx, status_rx) = std::sync::mpsc::channel();
             let (input_tx, input_rx) = unbounded_channel();
             let (keymap_tx, keymap_rx) = tokio::sync::watch::channel("keymap".to_string());
@@ -1396,8 +1627,8 @@ mod session_tests {
                 crd,
                 cwr,
                 VideoMode::Cpu,
-                frames_tx,
-                status_tx,
+                frames.clone(),
+                StatusSender::new(status_tx, wake),
                 input_rx,
                 keymap_rx,
             ));
@@ -1406,7 +1637,7 @@ mod session_tests {
                 wr: Framed::new(swr),
                 status: status_rx,
                 input: input_tx,
-                frames: frames_rx,
+                frames,
                 _keymap: keymap_tx,
             });
             let ended = tokio::time::timeout(WAIT, async {
@@ -1515,7 +1746,7 @@ mod session_tests {
                 .await;
             let picture = tokio::time::timeout(WAIT, async {
                 loop {
-                    if let Ok(p) = server.frames.try_recv() {
+                    if let Some(p) = server.frames.take() {
                         return p;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1532,6 +1763,52 @@ mod session_tests {
             assert_eq!(picture.stream, (w, h));
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_burst_of_small_frames_is_decoded_not_refused() {
+        let (w, h) = (1280, 720);
+        let mut encoder = gliff_sw::Encoder::new(
+            gliff_sw::EncoderSettings {
+                width: w,
+                height: h,
+                bitrate: 2_000_000,
+                framerate: 60,
+            },
+            false,
+        )
+        .unwrap();
+        let bgra: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8).collect();
+        let packets: Vec<Vec<u8>> = (0..60)
+            .map(|i| encoder.encode_bgra(&bgra, i == 0).unwrap().main.to_vec())
+            .collect();
+        eprintln!(
+            "burst bytes: {}",
+            packets.iter().map(Vec::len).sum::<usize>()
+        );
+        let ended = with_session(|mut server| async move {
+            server.handshake(config((w, h), (w, h))).await;
+            server.statuses_until(connected).await;
+            for (i, data) in packets.iter().enumerate() {
+                let frame = ServerMsg::VideoFrame {
+                    frame_id: i as u64,
+                    pts_us: 0,
+                    keyframe: i == 0,
+                    damage: Vec::new(),
+                    data_len: data.len() as u32,
+                    aux_len: 0,
+                };
+                server
+                    .wr
+                    .write_msg_with_payloads(&frame, &[data])
+                    .await
+                    .unwrap();
+            }
+            server
+                .expect(|m| matches!(m, ClientMsg::FrameAck { frame_id: 59, .. }))
+                .await;
+        });
+        ended.unwrap();
     }
 
     #[test]
@@ -1647,5 +1924,76 @@ mod session_tests {
         assert!(is_legacy_repeat(&mut held, 31, true));
         assert!(!is_legacy_repeat(&mut held, 31, false));
         assert!(!is_legacy_repeat(&mut held, 31, true));
+    }
+
+    #[test]
+    fn outbound_coalesces_consecutive_pointer_motion_only() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let mut writer = Framed::new(client);
+            let mut reader = Framed::new(server);
+            let (tx, mut rx) = unbounded_channel();
+            tx.send((ClientMsg::PointerMotion { x: 1.0, y: 2.0 }, Bytes::new()))
+                .unwrap();
+            tx.send((ClientMsg::PointerMotion { x: 3.0, y: 4.0 }, Bytes::new()))
+                .unwrap();
+            tx.send((ClientMsg::PointerMotion { x: 5.0, y: 6.0 }, Bytes::new()))
+                .unwrap();
+            tx.send((
+                ClientMsg::PointerButton {
+                    button: 272,
+                    pressed: true,
+                },
+                Bytes::new(),
+            ))
+            .unwrap();
+            tx.send((ClientMsg::PointerMotion { x: 7.0, y: 8.0 }, Bytes::new()))
+                .unwrap();
+            drop(tx);
+
+            write_outbound(&mut writer, &mut rx).await.unwrap();
+            drop(writer);
+
+            let m1 = reader.read_msg::<ClientMsg>().await.unwrap();
+            let m2 = reader.read_msg::<ClientMsg>().await.unwrap();
+            let m3 = reader.read_msg::<ClientMsg>().await.unwrap();
+            assert!(matches!(m1, ClientMsg::PointerMotion { x, y } if x == 5.0 && y == 6.0));
+            assert!(matches!(
+                m2,
+                ClientMsg::PointerButton {
+                    button: 272,
+                    pressed: true
+                }
+            ));
+            assert!(matches!(m3, ClientMsg::PointerMotion { x, y } if x == 7.0 && y == 8.0));
+        });
+    }
+
+    #[test]
+    fn decode_queue_budget_closes_on_frames_or_bytes() {
+        let mut budget = DecodeQueueBudget::default();
+        for _ in 0..MAX_DECODE_QUEUE_FRAMES {
+            assert!(budget.has_room());
+            budget.push(1024);
+        }
+        assert!(!budget.has_room());
+        budget.release(1024);
+        assert!(budget.has_room());
+
+        let mut byte_budget = DecodeQueueBudget::default();
+        byte_budget.push(MAX_DECODE_QUEUE_BYTES);
+        assert!(!byte_budget.has_room());
+        byte_budget.release(MAX_DECODE_QUEUE_BYTES);
+        assert!(byte_budget.has_room());
+    }
+
+    #[test]
+    fn decode_device_reports_cpu_when_decoder_is_cpu() {
+        let cpu = VideoDecoder::Cpu(Box::new(gliff_sw::Decoder::new(false, 320, 240).unwrap()));
+        assert_eq!(decode_device(&None, &cpu), "cpu");
     }
 }
