@@ -46,6 +46,8 @@ pub struct Config {
     pub full_chroma: bool,
     /// What the capture ring is made of; `Shm` implies the CPU tier.
     pub capture: CaptureMode,
+    /// Hold this bitrate instead of adapting (see [`RateController::pin`]).
+    pub fixed_bitrate: Option<u32>,
 }
 
 /// Events from the capture thread.
@@ -1392,12 +1394,15 @@ impl VideoStart {
             );
         }
         let streams = if chroma == ChromaMode::Dual420 { 2 } else { 1 };
-        let ctl = RateController::new(
+        let mut ctl = RateController::new(
             stream.0 as u64 * stream.1 as u64,
             streams,
             MAX_FPS,
             cfg.bitrate,
         );
+        if let Some(bps) = cfg.fixed_bitrate {
+            ctl.pin(bps);
+        }
         let settings = encoder_settings(
             stream.0,
             stream.1,
@@ -2371,6 +2376,7 @@ mod tests {
             video: VideoMode::Cpu,
             full_chroma: false,
             capture: CaptureMode::Auto,
+            fixed_bitrate: None,
         };
         let caps = ClientCaps {
             max_width: 1920,

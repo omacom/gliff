@@ -77,6 +77,11 @@ struct Cli {
     /// GLIFF_CAPTURE environment variable.
     #[arg(long, value_parser = ["auto", "dmabuf", "shm"])]
     capture: Option<String>,
+    /// Stream at exactly this bitrate (bits per second) instead of adapting
+    /// to the link. For a link with headroom whose queueing is noisy enough
+    /// to make the adaptive controller oscillate.
+    #[arg(long)]
+    fixed_bitrate: Option<u32>,
 }
 
 fn main() -> Result<()> {
@@ -109,6 +114,7 @@ fn main() -> Result<()> {
         video: gliff_sw::VideoMode::resolve(cli.video.as_deref()),
         full_chroma: cli.full_chroma,
         capture: hypr_capture::CaptureMode::resolve(cli.capture.as_deref()),
+        fixed_bitrate: cli.fixed_bitrate.filter(|bps| *bps > 0),
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()
