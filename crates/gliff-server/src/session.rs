@@ -291,9 +291,21 @@ where
         cursor_shape_id: 0,
     };
 
+    let privacy_supported = session
+        .caps
+        .features
+        .iter()
+        .any(|feature| feature == gliff_proto::FEATURE_PRIVACY);
+    let mut privacy: Option<crate::privacy::Privacy> = None;
     loop {
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
+                Some(Inbound::Msg(ClientMsg::Privacy { enabled })) => {
+                    if privacy_supported {
+                        privacy = session.set_privacy(enabled, privacy.take(), &cfg.target);
+                    }
+                    ControlFlow::Continue(())
+                }
                 Some(Inbound::Msg(msg)) => session.on_client_msg(msg).await?,
                 Some(Inbound::Clipboard(msg, payload)) => {
                     // A host copy already queued counts before a client offer that crossed it.
@@ -308,6 +320,11 @@ where
                     ControlFlow::Break(())
                 }
             },
+            reason = privacy_failure(&mut privacy) => {
+                tracing::warn!(reason, "privacy mode failed; turning it off");
+                privacy = session.set_privacy(false, privacy.take(), &cfg.target);
+                ControlFlow::Continue(())
+            }
             // A signal during setup waits here too, so it also ends in order.
             () = &mut shutdown => {
                 tracing::info!("session ended by signal");
@@ -375,6 +392,7 @@ where
         session.pump_encoder()?;
     }
 
+    drop(privacy);
     // Dropping the session ends it in order; see `impl Drop for Session`.
     drop(session);
     Ok(())
@@ -569,7 +587,42 @@ const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;
 
+async fn privacy_failure(privacy: &mut Option<crate::privacy::Privacy>) -> String {
+    match privacy {
+        Some(privacy) => privacy.failure().await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Session {
+    /// Cover or uncover the remote's other screens, only while this session
+    /// shows a private one, and tell the client the outcome.
+    fn set_privacy(
+        &mut self,
+        enabled: bool,
+        current: Option<crate::privacy::Privacy>,
+        target: &Target,
+    ) -> Option<crate::privacy::Privacy> {
+        let next = match (enabled && self.output.is_headless(), current) {
+            (false, _) => None,
+            (true, Some(covers)) => Some(covers),
+            (true, None) => match crate::privacy::Privacy::start(target, &self.output.name) {
+                Ok(covers) => Some(covers),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "cannot turn privacy mode on");
+                    None
+                }
+            },
+        };
+        self.writer.send(
+            ServerMsg::Privacy {
+                enabled: next.is_some(),
+            },
+            Vec::new(),
+        );
+        next
+    }
+
     async fn on_client_msg(&mut self, msg: ClientMsg) -> Result<ControlFlow<()>> {
         match msg {
             ClientMsg::Bye => return Ok(ControlFlow::Break(())),
@@ -689,6 +742,8 @@ impl Session {
                 tracing::debug!(caps, num, "client locks");
                 self.inject(InputCmd::SetLocks { caps, num })
             }
+            // Handled by the session loop, which owns the covers.
+            ClientMsg::Privacy { .. } => {}
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))
