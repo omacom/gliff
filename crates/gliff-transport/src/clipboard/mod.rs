@@ -945,6 +945,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_socket_in_a_copied_folder_is_not_listed() {
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"hello").unwrap();
+        let socket = root.join("agent.sock");
+        let _socket = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let local = list_files(&[root, socket]).unwrap();
+        let mut paths: Vec<&str> = local.entries.iter().map(|e| e.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["project", "project/a.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_spool_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let base = tempfile::tempdir().unwrap();
