@@ -42,7 +42,7 @@ pub struct LinkEstimator {
     /// Cumulative acked bytes and the time of the last ack.
     delivered: u64,
     delivered_time: Option<Instant>,
-    /// Raw round-trip samples for the sliding base window.
+    /// Candidates for the base RTT, oldest and smallest first.
     rtt_window: VecDeque<(Instant, f64)>,
     srtt_ms: Option<f64>,
     mdev_ms: f64,
@@ -160,6 +160,15 @@ impl LinkEstimator {
     }
 
     fn record_rtt(&mut self, now: Instant, rtt_ms: f64) {
+        // Older samples at least this large expire first and can never
+        // supply the window minimum again.
+        while self
+            .rtt_window
+            .back()
+            .is_some_and(|(_, ms)| ms.total_cmp(&rtt_ms).is_ge())
+        {
+            self.rtt_window.pop_back();
+        }
         self.rtt_window.push_back((now, rtt_ms));
         while self
             .rtt_window
@@ -210,10 +219,7 @@ impl LinkEstimator {
 
     /// Minimum round trip over the base window.
     pub fn base_rtt_ms(&self, _now: Instant) -> Option<f64> {
-        self.rtt_window
-            .iter()
-            .map(|(_, ms)| *ms)
-            .min_by(|a, b| a.total_cmp(b))
+        self.rtt_window.front().map(|(_, ms)| *ms)
     }
 
     pub fn mdev_ms(&self) -> f64 {
@@ -807,6 +813,37 @@ pub fn cpu_rebuild_due(current: (u32, u32), wanted: (u32, u32), since_rebuild: D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_rtt_matches_a_full_window_scan() {
+        let start = Instant::now();
+        let mut link = LinkEstimator::new();
+        let mut samples = Vec::new();
+        assert_eq!(link.base_rtt_ms(start), None);
+        // Include a tie, the exact expiry boundary, an idle gap and a new low.
+        for (ms, rtt) in [
+            (0, 2.0),
+            (1, 2.0),
+            (2, 4.0),
+            (10_000, 5.0),
+            (10_001, 6.0),
+            (10_002, 7.0),
+            (30_000, 9.0),
+            (30_001, 1.0),
+        ] {
+            let now = start + Duration::from_millis(ms);
+            link.record_rtt(now, rtt);
+            samples.push((now, rtt));
+            let min = samples
+                .iter()
+                .filter(|(at, _)| now.duration_since(*at) <= BASE_WINDOW)
+                .map(|(_, rtt)| *rtt)
+                .min_by(f64::total_cmp);
+            assert_eq!(link.base_rtt_ms(now), min);
+            // The window advances on the next sample, even after an idle gap.
+            assert_eq!(link.base_rtt_ms(now + BASE_WINDOW), min);
+        }
+    }
 
     #[test]
     fn cpu_rebuilds_are_paced_except_for_congestion() {
