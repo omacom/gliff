@@ -171,6 +171,35 @@ impl KeyState {
         self.last_mods
     }
 
+    /// Lock `layout` and the modifiers named in `locked`; names this keymap
+    /// lacks are ignored, and a layout it lacks is the first. Returns the new
+    /// `(depressed, latched, locked, group)`, to send even when unchanged here:
+    /// Hyprland's `numlock_by_default` locks Num Lock on a new virtual keyboard.
+    pub fn set_keyboard_locks(&mut self, layout: u32, locked: &[String]) -> (u32, u32, u32, u32) {
+        let layout = if layout < self.keymap.num_layouts() {
+            layout
+        } else {
+            0
+        };
+        let mut mask = 0;
+        for name in locked {
+            let index = self.keymap.mod_get_index(name);
+            if index != xkb::MOD_INVALID {
+                mask |= 1 << index;
+            }
+        }
+        self.state.update_mask(
+            self.state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+            self.state.serialize_mods(xkb::STATE_MODS_LATCHED),
+            mask,
+            self.state.serialize_layout(xkb::STATE_LAYOUT_DEPRESSED),
+            self.state.serialize_layout(xkb::STATE_LAYOUT_LATCHED),
+            layout,
+        );
+        self.last_mods = self.mods();
+        self.last_mods
+    }
+
     /// Lock or unlock Caps Lock and Num Lock, leaving the other modifiers
     /// and the layout alone. Returns the new `(depressed, latched, locked,
     /// group)`, to send even when unchanged here: Hyprland's
@@ -292,6 +321,30 @@ mod tests {
         .unwrap();
         assert!(text.contains("xkb_keymap"));
         assert!(text.contains("xkb_symbols"));
+    }
+
+    #[test]
+    fn takes_locks_by_name() {
+        let text = keymap_from_names(&KeymapNames {
+            layout: "us,es".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut ks = KeyState::from_text(&text).unwrap();
+        // Even an initial all-off request returns the mask so a freshly created
+        // virtual keyboard with `numlock_by_default` has Num Lock cleared.
+        assert_eq!(ks.set_keyboard_locks(0, &[]), (0, 0, 0, 0));
+        let lock = 1 << ks.keymap.mod_get_index(xkb::MOD_NAME_CAPS);
+        let mods = ks.set_keyboard_locks(1, &[xkb::MOD_NAME_CAPS.into(), "NoSuchMod".into()]);
+        assert_eq!((mods.2, mods.3), (lock, 1));
+        assert_eq!(
+            ks.set_keyboard_locks(1, &[xkb::MOD_NAME_CAPS.into()]),
+            mods,
+            "unchanged locks still return the mask"
+        );
+        // A layout the keymap lacks is the first; no names unlock.
+        let cleared = ks.set_keyboard_locks(7, &[]);
+        assert_eq!((cleared.2, cleared.3), (0, 0));
     }
 
     #[test]
