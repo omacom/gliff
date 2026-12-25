@@ -15,7 +15,7 @@ fi
 # means nothing to do, which is always the case under makepkg. A build with
 # arguments, such as -p for one crate, only runs cargo.
 if [ $# -eq 0 ] && command -v pacman >/dev/null 2>&1; then
-  need="gcc pkgconf gtk4>=4.14 libadwaita>=1.5 libva>=2.20 libdrm libxkbcommon wayland dbus vulkan-icd-loader"
+  need="gcc pkgconf gtk4>=4.14 libadwaita>=1.5 libva>=2.20 libdrm libvpx libxkbcommon wayland dbus vulkan-icd-loader"
   if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
     need="rust $need"
   fi
