@@ -1,12 +1,15 @@
 //! Joins the compositor's clipboard (`hypr_input::Clipboard`) to the peer
 //! (`gliff_transport::clipboard::Transfers`).
 //!
-//! Compositor to client: a new selection becomes an Offer of its mime types
-//! (a `text/uri-list` is read and turned into a file list); when the client
+//! The server joins them for a client. `gliff --control`, which has no window
+//! to own the clipboard, joins them for each machine it drives.
+//!
+//! Compositor to peer: a new selection becomes an Offer of its mime types
+//! (a `text/uri-list` is read and turned into a file list); when the peer
 //! asks for an item, the compositor's pipe for it is streamed out.
 //!
-//! Client to compositor: the client's Offer is advertised as our selection;
-//! when an application pastes, the item is fetched from the client straight
+//! Peer to compositor: the peer's Offer is advertised as our selection;
+//! when an application pastes, the item is fetched from the peer straight
 //! into the application's pipe. A file paste first spools every file, once
 //! per offer, then hands the application a URI list pointing at the spool.
 
@@ -58,15 +61,20 @@ struct RemoteOffer {
 pub struct Bridge {
     transfers: Transfers,
     jobs: Jobs,
-    compositor: Option<Clipboard>,
+    compositor: Option<Rc<Clipboard>>,
     local: Rc<RefCell<LocalOffer>>,
     remote: Rc<RefCell<RemoteOffer>>,
     /// Bumped per selection so a slow offer build for a stale one is dropped.
     selection_gen: Rc<Cell<u64>>,
+    /// The server's last offer that reached this client, sent along with ours
+    /// so the server can tell a copy that crossed its own; `None` on the
+    /// server.
+    seen_server: Cell<Option<u32>>,
 }
 
 impl Bridge {
-    pub fn new(transfers: Transfers, jobs: Jobs, compositor: Option<Clipboard>) -> Self {
+    /// The server's end.
+    pub fn new(transfers: Transfers, jobs: Jobs, compositor: Option<Rc<Clipboard>>) -> Self {
         Self {
             transfers,
             jobs,
@@ -74,10 +82,26 @@ impl Bridge {
             local: Rc::default(),
             remote: Rc::default(),
             selection_gen: Rc::new(Cell::new(0)),
+            seen_server: Cell::new(None),
         }
     }
 
-    /// A message from the client.
+    /// The client's end. Its owner reports each offer of the server with
+    /// [`Bridge::saw_server_offer`].
+    pub fn for_client(transfers: Transfers, jobs: Jobs, compositor: Option<Rc<Clipboard>>) -> Self {
+        Self {
+            seen_server: Cell::new(Some(0)),
+            ..Self::new(transfers, jobs, compositor)
+        }
+    }
+
+    /// The server's offer `serial` got here, whether or not it is taken:
+    /// selections made from now on are newer.
+    pub fn saw_server_offer(&self, serial: u32) {
+        self.seen_server.set(Some(serial));
+    }
+
+    /// A message from the peer.
     pub fn on_peer_msg(&self, msg: ClipboardMsg, payload: Bytes) {
         match self.transfers.on_msg(msg, payload) {
             Some(Event::Offer {
@@ -203,6 +227,7 @@ impl Bridge {
                         None
                     }
                 });
+        let seen_server = self.seen_server.get();
         let transfers = self.transfers.clone();
         let local = self.local.clone();
         let selection_gen = self.selection_gen.clone();
@@ -219,7 +244,7 @@ impl Bridge {
             let _ = transfers
                 .send(ClipboardMsg::Offer {
                     serial: gen as u32,
-                    seen_server: None,
+                    seen_server,
                     mime_types: offered,
                     files: entries,
                 })
