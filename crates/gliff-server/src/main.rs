@@ -77,6 +77,11 @@ struct Cli {
     /// GLIFF_CAPTURE environment variable.
     #[arg(long, value_parser = ["auto", "dmabuf", "shm"])]
     capture: Option<String>,
+    /// Cap the stream and a headless output's mode at this refresh rate (Hz)
+    /// instead of following the client's monitor. A lower cap puts more of
+    /// the link's bits into each frame.
+    #[arg(long)]
+    max_fps: Option<u32>,
 }
 
 fn main() -> Result<()> {
@@ -109,6 +114,7 @@ fn main() -> Result<()> {
         video: gliff_sw::VideoMode::resolve(cli.video.as_deref()),
         full_chroma: cli.full_chroma,
         capture: hypr_capture::CaptureMode::resolve(cli.capture.as_deref()),
+        max_fps: cli.max_fps.filter(|hz| *hz > 0),
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()
