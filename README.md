@@ -73,11 +73,16 @@ pick a screen, or to always get a private one:
 gliff --output DP-1 user@host   # mirror a named remote screen
 gliff --headless user@host      # a private remote screen, sized and
                                 # scaled to this window
+gliff --headless --output gliff-desktop user@host
+                                # a persistent named virtual screen
 ```
 
 A mirrored screen keeps its own size and is fitted into the window. A private
 screen follows the window as you resize it, and is removed when you
-disconnect. On a private screen the remote pointer is drawn into the picture
+disconnect. With `--headless --output NAME` the virtual screen is persistent:
+it is created if missing, adopted if present, keeps its workspaces across
+connections, and is resized to the window on each connection. On a private
+screen the remote pointer is drawn into the picture
 and the local one is hidden; `--show-local-pointer` keeps the local pointer
 too, which moves with no delay while the remote one trails it.
 

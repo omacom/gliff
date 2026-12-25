@@ -38,6 +38,9 @@ use crate::notify;
 pub struct Config {
     pub target: Target,
     pub output: Option<String>,
+    /// The output is the client's own screen: create it if it is missing and
+    /// resize it to the client's window.
+    pub headless: bool,
     pub render_node: PathBuf,
     pub low_bandwidth: bool,
     pub bitrate: Option<u32>,
@@ -1640,8 +1643,9 @@ impl<O, C, I> DerefMut for ServedOutput<O, C, I> {
     }
 }
 
-/// The output being served. A created headless output is removed on drop, on
-/// every exit path including a failure later in setup.
+/// The output being served. A created headless output is resized to the
+/// client's window; one the client only owns for this session is removed on
+/// drop, on every exit path including a failure later in setup.
 struct SessionOutput {
     name: String,
     /// Physical (captured) size.
@@ -1649,7 +1653,13 @@ struct SessionOutput {
     height: u32,
     /// Output scale; the logical size the pointer works in is size / scale.
     scale: f32,
+    /// Some when the output is virtual (created by gliff, or a persistent
+    /// virtual output gliff was pointed at), so its mode follows the window.
     headless: Option<hypr_ipc::Instance>,
+    /// Remove the virtual output when the session ends. False for a
+    /// persistent one (`--headless --output NAME`), which keeps its
+    /// workspaces for the next connection.
+    remove_on_drop: bool,
     awake: Option<KeepAwake>,
     /// Keeps other sessions off a headless output's name until it is gone.
     _claim: Option<std::fs::File>,
@@ -1675,8 +1685,10 @@ impl Drop for SessionOutput {
         // Join the poller before removing its output, so every in-flight
         // DPMS request finishes while we still own the monitor.
         drop(self.awake.take());
-        if let Some(instance) = &self.headless {
-            let _ = instance.remove_output(&self.name);
+        if self.remove_on_drop {
+            if let Some(instance) = &self.headless {
+                let _ = instance.remove_output(&self.name);
+            }
         }
     }
 }
@@ -1725,9 +1737,71 @@ fn encoder_settings(
     }
 }
 
-/// Pick the named output, or create a headless one sized to the client.
-/// In `auto` mode, falls back to a headless output when there is no enabled
-/// monitor to mirror.
+/// A mirror of an existing output: the remote keeps its own mode, and the
+/// stream is fitted into the client's window.
+fn mirror_output(m: &hypr_ipc::Monitor) -> SessionOutput {
+    SessionOutput {
+        name: m.name.clone(),
+        width: if m.transform & 1 != 0 {
+            m.height
+        } else {
+            m.width
+        } & !1,
+        height: if m.transform & 1 != 0 {
+            m.width
+        } else {
+            m.height
+        } & !1,
+        scale: m.scale,
+        headless: None,
+        remove_on_drop: false,
+        awake: None,
+        _claim: None,
+    }
+}
+
+/// Bring an adopted virtual output within the server's headless cap before
+/// the session starts capturing it. A persistent output can sit at a mode the
+/// capture path rejects — a monitor rule, or a previous larger client — and
+/// the client's own resize only arrives after capture has begun, so it cannot
+/// be relied on to shrink the output in time.
+fn bound_adopted_output(instance: &hypr_ipc::Instance, output: &mut SessionOutput) -> Result<()> {
+    let (want_w, want_h) = headless_cap(output.width, output.height);
+    if (want_w, want_h) == (output.width, output.height) {
+        return Ok(());
+    }
+    tracing::info!(
+        width = want_w,
+        height = want_h,
+        "bounding the adopted output to the headless cap"
+    );
+    if let Err(e) = instance.set_monitor_mode(&output.name, want_w, want_h, 60, output.scale) {
+        tracing::warn!(error = %e, "could not bound the adopted output mode");
+        return Ok(());
+    }
+    // Hyprland applies the mode asynchronously; use whatever it settled on.
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(50));
+        let mons = instance.monitors()?;
+        let Some(m) = mons.iter().find(|m| m.name == output.name) else {
+            continue;
+        };
+        output.width = m.width & !1;
+        output.height = m.height & !1;
+        output.scale = m.scale;
+        if (m.width & !1, m.height & !1) == (want_w, want_h) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Pick the named output, or create a virtual one sized to the client.
+/// `--headless` alone creates a private output that is removed on exit;
+/// `--headless --output NAME` adopts (or creates) a persistent virtual
+/// output, so the desktop on it survives reconnects and is resized to the
+/// window each time. In `auto` mode, falls back to a headless output when
+/// there is no enabled monitor to mirror.
 fn setup_output(
     instance: &hypr_ipc::Instance,
     cfg: &Config,
@@ -1742,48 +1816,82 @@ fn setup_output_with_locks(
     instance: &hypr_ipc::Instance,
     cfg: &Config,
     caps: &ClientCaps,
-    locks_dir: impl FnOnce() -> Result<PathBuf>,
+    locks_dir: impl Fn() -> Result<PathBuf>,
 ) -> Result<SessionOutput> {
-    if let Some(name) = &cfg.output {
+    // A named `--headless --output NAME` output is the client's own screen
+    // and survives the session. Claim its name first, before looking at the
+    // monitor list, so a second client that asks for the same output is
+    // rejected instead of sharing (and resizing) it under the first.
+    let named = cfg
+        .output
+        .as_deref()
+        .filter(|name| *name != "auto" && cfg.headless);
+    let mut named_claim: Option<std::fs::File> = None;
+    if let Some(name) = named {
+        let locks = locks_dir()?;
+        std::fs::create_dir_all(&locks).context("create the headless name locks' directory")?;
+        named_claim = Some(claim_named_output(&locks, &instance.signature, name)?);
+    }
+
+    let persistent_name = if let Some(name) = cfg.output.as_deref().filter(|name| *name != "auto") {
         let mons = instance.monitors()?;
-        let found = match name.as_str() {
-            "auto" => main_monitor(&mons),
-            _ => Some(
-                mons.iter()
-                    .find(|m| m.name == *name)
-                    .with_context(|| format!("no output {name}"))?,
-            ),
-        };
-        if let Some(m) = found {
-            return Ok(SessionOutput {
-                name: m.name.clone(),
-                width: if m.transform & 1 != 0 {
-                    m.height
-                } else {
-                    m.width
-                } & !1,
-                height: if m.transform & 1 != 0 {
-                    m.width
-                } else {
-                    m.height
-                } & !1,
-                scale: m.scale,
-                headless: None,
-                awake: None,
-                _claim: None,
-            });
+        if let Some(m) = mons.iter().find(|m| m.name == name) {
+            // Called with --headless, the named output is the client's
+            // virtual screen, so its mode follows the window. Without it,
+            // this is an ordinary mirror of a real monitor.
+            let mut output = mirror_output(m);
+            if cfg.headless {
+                output.headless = Some(instance.clone());
+                // A persistent virtual output idles between connections and
+                // may have been switched off; keep it on, as a created one is.
+                output.awake = Some(KeepAwake::start(instance.clone(), output.name.clone())?);
+                output._claim = named_claim.take();
+                bound_adopted_output(instance, &mut output)?;
+            }
+            return Ok(output);
+        }
+        if !cfg.headless {
+            anyhow::bail!("no output {name}");
+        }
+        // A named virtual output that does not exist yet: with a real
+        // monitor attached, mirror it instead of adding an empty screen
+        // beside it. It is created below only for a headless compositor.
+        if let Some(m) = main_monitor(&mons) {
+            tracing::info!(output = %m.name, "no virtual output yet; mirroring the attached monitor");
+            return Ok(mirror_output(m));
+        }
+        Some(name.to_string())
+    } else if !cfg.headless {
+        let name = cfg.output.as_deref().unwrap_or("auto");
+        let mons = instance.monitors()?;
+        if let Some(m) = main_monitor(&mons) {
+            return Ok(mirror_output(m));
+        }
+        if name != "auto" {
+            anyhow::bail!("no output {name}");
         }
         tracing::info!("no enabled monitor to mirror; creating a headless output");
-    }
-    // Not in the instance's directory: a new file there makes it the newest,
-    // which is how a session with no signature picks its compositor.
-    let locks = locks_dir()?;
-    std::fs::create_dir_all(&locks).context("create the headless name locks' directory")?;
-    let (requested, claim) = claim_output_name(&locks, &instance.signature, || {
-        instance
-            .monitors()
-            .map(|mons| mons.into_iter().map(|m| m.name).collect())
-    })?;
+        None
+    } else {
+        None
+    };
+    let persistent = persistent_name.is_some();
+    let (requested, claim) = match persistent_name {
+        Some(name) => (name, named_claim.take()),
+        None => {
+            // Not in the instance's directory: a new file there makes it the
+            // newest, which is how a session with no signature picks its
+            // compositor.
+            let locks = locks_dir()?;
+            std::fs::create_dir_all(&locks).context("create the headless name locks' directory")?;
+            let (requested, claim) = claim_output_name(&locks, &instance.signature, || {
+                instance
+                    .monitors()
+                    .map(|mons| mons.into_iter().map(|m| m.name).collect())
+            })?;
+            (requested, Some(claim))
+        }
+    };
     let (wait, timed_out) = match instance.create_headless_output(&requested) {
         Ok(()) => (Duration::from_secs(1), None),
         Err(e) if creation_may_complete(&e) => {
@@ -1800,8 +1908,9 @@ fn setup_output_with_locks(
         height: 0,
         scale: 1.0,
         headless: Some(instance.clone()),
+        remove_on_drop: !persistent,
         awake: None,
-        _claim: Some(claim),
+        _claim: claim,
     };
     wait_for_output(&output.name, wait, || {
         instance
@@ -1874,6 +1983,23 @@ fn claim_output_name(
     anyhow::bail!("no free headless output name")
 }
 
+/// Claim a specific named output for this session. Unlike the auto-named
+/// `gliff-N` outputs, a persistent `--headless --output NAME` output keeps its
+/// workspaces for the next connection; only one session may own it at a time,
+/// or a second client would resize it under the first. The flock is released
+/// when the session drops, leaving the output itself in place.
+fn claim_named_output(dir: &Path, signature: &str, name: &str) -> Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("{signature}-{name}.lock")))
+        .with_context(|| format!("claim headless output name {name}"))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .with_context(|| format!("output {name} is already in use by another session"))?;
+    Ok(file)
+}
+
 /// A timed-out request may still finish in the compositor. An explicit
 /// rejection must fail immediately instead of waiting for an unrelated output.
 fn creation_may_complete(error: &hypr_ipc::Error) -> bool {
@@ -1908,16 +2034,28 @@ fn is_gliff_headless(name: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether a monitor is a headless output. Hyprland reports headless outputs'
+/// description as `HEADLESS-<n>`, whatever their name, so a persistent
+/// `--headless --output NAME` screen (or another tool's headless screen) must
+/// not be mistaken for a real monitor when choosing what to mirror.
+fn is_headless_output(m: &hypr_ipc::Monitor) -> bool {
+    m.description.starts_with("HEADLESS")
+}
+
 /// The screen the user is most likely looking at: the focused monitor, else
 /// the leftmost enabled one. Hyprland's internal `FALLBACK` placeholder
-/// (created when no real monitor is attached) and gliff's own `gliff-<n>`
-/// headless outputs are skipped so `--output auto` creates a dedicated
-/// headless output instead of mirroring a placeholder or another session's
-/// (or a stale reconnecting) private screen.
+/// (created when no real monitor is attached), gliff's own `gliff-<n>`
+/// headless outputs and any headless output are skipped so `--output auto`
+/// creates a dedicated headless output instead of mirroring a placeholder or
+/// another session's (or a stale reconnecting) private screen.
 fn main_monitor(mons: &[hypr_ipc::Monitor]) -> Option<&hypr_ipc::Monitor> {
     let enabled = || {
-        mons.iter()
-            .filter(|m| !m.disabled && m.name != "FALLBACK" && !is_gliff_headless(&m.name))
+        mons.iter().filter(|m| {
+            !m.disabled
+                && m.name != "FALLBACK"
+                && !is_gliff_headless(&m.name)
+                && !is_headless_output(m)
+        })
     };
     enabled()
         .find(|m| m.focused)
@@ -2262,6 +2400,17 @@ mod tests {
         }
     }
 
+    fn monitor_with_description(
+        name: &str,
+        description: &str,
+        x: i32,
+        focused: bool,
+    ) -> hypr_ipc::Monitor {
+        let mut m = monitor(name, x, focused, false);
+        m.description = description.into();
+        m
+    }
+
     #[test]
     fn main_monitor_skips_disabled_fallback_and_gliff_headless_outputs() {
         for name in ["gliff-", "gliff-a", "gliff-1x", "xgliff-1", "HEADLESS-2"] {
@@ -2291,6 +2440,15 @@ mod tests {
             monitor("DP-2", 2560, true, false),
         ];
         assert_eq!(main_monitor(&mons).map(|m| m.name.as_str()), Some("DP-2"));
+
+        // A headless output (whatever its name) is skipped so it is not
+        // mirrored as a real monitor.
+        let mons = [
+            monitor_with_description("gliff-desktop", "HEADLESS-1", 0, true),
+            monitor("DP-1", 0, false, false),
+        ];
+        assert_eq!(main_monitor(&mons).map(|m| m.name.as_str()), Some("DP-1"));
+        assert!(main_monitor(&[monitor_with_description("work", "HEADLESS-2", 0, true)]).is_none());
     }
 
     #[derive(Debug)]
@@ -2307,6 +2465,14 @@ mod tests {
     fn run_setup_against_mock(
         initial_monitors_json: &str,
         output_cfg: Option<&str>,
+    ) -> (Result<OutputSummary>, Vec<String>) {
+        run_setup_against_mock_with_headless(initial_monitors_json, output_cfg, false)
+    }
+
+    fn run_setup_against_mock_with_headless(
+        initial_monitors_json: &str,
+        output_cfg: Option<&str>,
+        headless: bool,
     ) -> (Result<OutputSummary>, Vec<String>) {
         use std::io::{Read, Write};
         use std::os::unix::net::{UnixListener, UnixStream};
@@ -2365,6 +2531,7 @@ mod tests {
         let cfg = Config {
             target: Target::default(),
             output: output_cfg.map(str::to_owned),
+            headless,
             render_node: PathBuf::from("/dev/dri/renderD128"),
             low_bandwidth: false,
             bitrate: None,
@@ -2465,5 +2632,93 @@ mod tests {
             assert!(!out.headless);
             assert!(!commands.iter().any(|c| c.starts_with("output create")));
         }
+    }
+
+    #[test]
+    fn persistent_named_virtual_output_is_created_and_kept() {
+        let (result, commands) =
+            run_setup_against_mock_with_headless("[]", Some("gliff-desktop"), true);
+        let out = result.expect("should create the persistent output");
+        assert_eq!(out.name, "gliff-desktop");
+        assert!(out.headless);
+        assert_eq!((out.width, out.height), (1920, 1080));
+        assert!(commands
+            .iter()
+            .any(|c| c == "output create headless gliff-desktop"));
+        assert!(
+            !commands.iter().any(|c| c == "output remove gliff-desktop"),
+            "persistent output must stay after the session: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn persistent_named_virtual_output_adopts_an_existing_screen() {
+        let initial = r#"[{"id": 0, "name": "gliff-desktop", "width": 1920, "height": 1080, "focused": false, "disabled": false}]"#;
+        let (result, commands) =
+            run_setup_against_mock_with_headless(initial, Some("gliff-desktop"), true);
+        let out = result.expect("should adopt the existing output");
+        assert_eq!(out.name, "gliff-desktop");
+        assert!(out.headless);
+        assert!(!commands.iter().any(|c| c.starts_with("output create")));
+        assert!(!commands.iter().any(|c| c.starts_with("output remove")));
+    }
+
+    #[test]
+    fn persistent_named_virtual_output_mirrors_a_real_monitor_when_missing() {
+        let initial = r#"[{"id": 0, "name": "DP-1", "width": 2560, "height": 1440, "focused": true, "disabled": false}]"#;
+        let (result, commands) =
+            run_setup_against_mock_with_headless(initial, Some("gliff-desktop"), true);
+        let out = result.expect("should mirror the attached monitor");
+        assert_eq!(out.name, "DP-1");
+        assert!(!out.headless);
+        assert!(!commands.iter().any(|c| c.starts_with("output create")));
+    }
+
+    #[test]
+    fn a_named_output_is_claimed_against_a_second_client() {
+        // Its own directory, not the one `each_session_claims_the_lowest_name_no_one_holds`
+        // uses: tests run in parallel and that test removes its directory.
+        let dir = std::env::temp_dir().join(format!("gliff-named-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = claim_named_output(&dir, "sig", "work").expect("first claim");
+        assert!(
+            claim_named_output(&dir, "sig", "work").is_err(),
+            "a second session must not claim the same output"
+        );
+        assert!(claim_named_output(&dir, "sig", "other").is_ok());
+        drop(first);
+        assert!(
+            claim_named_output(&dir, "sig", "work").is_ok(),
+            "the claim must be released when the session drops"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn named_virtual_output_is_created_next_to_another_headless_screen() {
+        // gliff-desktop already exists as a headless output; asking for
+        // `work` must create `work`, not mirror the other headless screen.
+        let initial = r#"[{"id": 0, "name": "gliff-desktop", "description": "HEADLESS-1", "width": 1920, "height": 1080, "focused": true, "disabled": false}]"#;
+        let (result, commands) = run_setup_against_mock_with_headless(initial, Some("work"), true);
+        let out = result.expect("should create the requested virtual output");
+        assert_eq!(out.name, "work");
+        assert!(out.headless);
+        assert!(commands.iter().any(|c| c == "output create headless work"));
+        assert!(!commands.iter().any(|c| c == "output remove work"));
+    }
+
+    #[test]
+    fn adopting_an_oversized_virtual_output_is_bounded_before_capture() {
+        let initial = r#"[{"id": 0, "name": "gliff-desktop", "description": "HEADLESS-1", "width": 5120, "height": 1440, "focused": true, "disabled": false}]"#;
+        let (result, commands) =
+            run_setup_against_mock_with_headless(initial, Some("gliff-desktop"), true);
+        let out = result.expect("should adopt and bound the output");
+        assert_eq!(out.name, "gliff-desktop");
+        assert!(out.headless);
+        assert!(
+            commands.iter().any(|c| c.contains("4096x1152")),
+            "expected a bounded mode request, got {commands:?}"
+        );
+        assert!(!commands.iter().any(|c| c.starts_with("output create")));
     }
 }
