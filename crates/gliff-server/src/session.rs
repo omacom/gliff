@@ -11,14 +11,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 
 use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
     OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_ENDED_BY_HOST,
-    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, FEATURE_CLIENT_REPEAT,
-    PROTOCOL_VERSION,
+    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SCREEN_GONE, ERROR_SETUP, ERROR_VERSION,
+    FEATURE_CLIENT_REPEAT, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
@@ -128,6 +129,7 @@ where
     .await?;
     tracing::info!(output = %output.name, output.width, output.height, headless = output.is_headless(), "session output ready");
 
+    let mut removed = watch_removal(&instance, &output);
     let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
     let codec = Codec::H264;
     writer
@@ -291,7 +293,7 @@ where
         cursor_shape_id: 0,
     };
 
-    loop {
+    let removal_first = loop {
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
                 Some(Inbound::Msg(msg)) => session.on_client_msg(msg).await?,
@@ -332,7 +334,11 @@ where
                 }
                 ControlFlow::Continue(())
             }
-            ev = cap_rx.recv() => session.on_capture(ev)?,
+            Ok(()) = &mut removed, if !removed.is_terminated() => break true,
+            ev = cap_rx.recv() => match session.on_capture(ev)? {
+                ControlFlow::Break(()) if !removed.is_terminated() => break false,
+                flow => flow,
+            },
             report = write_reports.recv() => {
                 let elapsed = report.context("writer task ended")??;
                 // A write that took longer than a frame interval means the
@@ -370,14 +376,57 @@ where
             }
         };
         if flow.is_break() {
-            break;
+            return Ok(());
         }
         session.pump_encoder()?;
-    }
+    };
 
-    // Dropping the session ends it in order; see `impl Drop for Session`.
-    drop(session);
+    session.output.stop();
+    if let Some(notice) = removal_notice(&session.output.name, removal_first, removed).await {
+        tracing::warn!(output = %session.output.name, "the mirrored monitor went away; ending the session");
+        session.writer.send(notice, Vec::new());
+        if !session
+            .writer
+            .drain(&mut write_reports, END_NOTICE_TIMEOUT)
+            .await
+        {
+            tracing::warn!("cannot tell the client its monitor went away");
+        }
+    }
     Ok(())
+}
+
+fn watch_removal(instance: &hypr_ipc::Instance, output: &SessionOutput) -> oneshot::Receiver<()> {
+    let (tx, rx) = oneshot::channel();
+    if !output.is_headless() {
+        match instance.monitor_removals() {
+            Ok(mut removals) => {
+                let name = output.name.clone();
+                std::thread::spawn(move || {
+                    if removals.any(|removed| removed == name) {
+                        let _ = tx.send(());
+                    }
+                });
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot follow Hyprland's monitor events"),
+        }
+    }
+    rx
+}
+
+// Wayland can stop capture before Hyprland posts monitorremoved. Give the
+// event socket a bounded chance to catch up after releasing the capture.
+async fn removal_notice(
+    name: &str,
+    removal_first: bool,
+    removed: oneshot::Receiver<()>,
+) -> Option<ServerMsg> {
+    let gone = removal_first
+        || matches!(
+            tokio::time::timeout(END_NOTICE_TIMEOUT, removed).await,
+            Ok(Ok(()))
+        );
+    gone.then(|| ServerMsg::error(ERROR_SCREEN_GONE, format!("{name} went away")))
 }
 
 /// Read the client's Hello and check its protocol version.
@@ -1620,6 +1669,12 @@ struct ServedOutput<O, C, I> {
 
 impl<O, C, I> Drop for ServedOutput<O, C, I> {
     fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl<O, C, I> ServedOutput<O, C, I> {
+    fn stop(&mut self) {
         // Hyprland 0.56 aborts if a cursor capture session is still alive
         // when its monitor is removed. `output` drops after this body.
         drop(self.capturer.take());
@@ -2047,6 +2102,26 @@ fn stream_limit(encoder: (u32, u32), caps: &ClientCaps) -> Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_removal_after_capture_stops_still_tells_the_client() {
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            tx.send(()).unwrap();
+        });
+        let notice = removal_notice("DP-1", false, rx).await;
+        assert!(matches!(
+            notice,
+            Some(ServerMsg::Error {
+                code: ERROR_SCREEN_GONE,
+                ..
+            })
+        ));
+
+        let (tx, rx) = oneshot::channel();
+        drop(tx);
+        assert!(removal_notice("DP-1", false, rx).await.is_none());
+    }
 
     #[tokio::test]
     async fn a_setup_failure_after_a_signal_reports_the_host_ending() {
