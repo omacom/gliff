@@ -142,6 +142,43 @@ incomplete".
   both modes, since it cannot reach the target even at the highest QP. It is
   noise; the stream still decodes.
 
+## Intel Ivy Bridge (hasvk + i965)
+
+Found on an HD 4000 (Ivy Bridge GT2, a MacBookAir5,1) with Mesa 26.3.1 and
+`libva-intel-driver` (i965) 2.4.5. `gliff-probe gpu`, `surfaces` and
+`roundtrip` pass, and Mesa warns "Ivy Bridge Vulkan support is incomplete".
+
+- **Entrypoint.** `VAEntrypointEncSlice`, rate control CQP | CBR | VBR,
+  packed headers 0x1f, maximum 4096x4096, the same as Haswell.
+- **The hand-off.** i965 exports NV12 with modifier 0x100000000000002 and
+  hasvk imports it with STORAGE, so the direct split path runs
+  (`gliff-probe surfaces`: Y 79.7 dB, UV 79.4 dB).
+- **CBR starts too coarse.** On a fixed 1366x768 still image the first
+  keyframe was 12290 bytes and scored 34.7 dB against the CPU reference,
+  under the 35 dB bar of `gliff-probe pipeline`, in three runs out of three.
+  The synthetic `roundtrip` stream (1280x720, 20 frames, 20 Mbps) started at
+  37 to 41 dB and needed 8 frames to pass 45 dB. With VBR and
+  `initial_qp = 18`, the Haswell setting, the same still was 83892 bytes and
+  scored 44.4 dB, and `roundtrip` held 47.9 dB or better from the first
+  frame. The encoder therefore uses VBR on Ivy Bridge with i965 as well
+  (`pick_rate_control`).
+- **What VBR costs.** The 20 Mbps synthetic stream shrank from 1279172 to
+  953029 bytes. At 4 Mbps it grew from 485296 to 789412 bytes (minimum 34.1
+  dB against 41.4 dB), so a low target is held less tightly than under CBR.
+  On an idle mirrored desktop the median frame grew from 2.3 to 5.5 KiB
+  under CBR to 12.5 to 12.9 KiB (0.1 to 0.2 Mbit/s against 0.2 to 0.3).
+- **Driver messages in a live session.** In 40 second headless sessions
+  at 2472x1486 with an idle screen, CBR printed "Unrepairable overflow!" 2
+  and 2 times and "Unrepairable underflow!" 0 and 2 times. VBR printed no
+  overflow and "Unrepairable underflow!" 36 and 14 times. Two 20 second
+  streams of an idle mirrored 1366x768 desktop printed neither in either
+  mode. The change is for picture quality, not for silence.
+- **A busy frame can still fail the probe.** One captured desktop frame
+  with a 68 KB CBR keyframe scored 28.0 dB under CBR and 34.6 dB under VBR,
+  both below the bar. The CPU tier scored 32.2 dB on it.
+- **Decode.** As a client of a Tiger Lake server (iHD) this machine decoded
+  a 1366x768 session on the GPU.
+
 ## NVIDIA (proprietary driver, Vulkan Video)
 
 Found on a GeForce RTX 5070 Ti, driver 610.57.04, Hyprland on DP-1 at
