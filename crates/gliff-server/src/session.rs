@@ -24,7 +24,7 @@ use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
 use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
 use gliff_transport::Framed;
-use gliff_vk::{DmabufPlane, EncodedFrame, Encoder, EncoderSettings, Gpu};
+use gliff_vk::{DirtyRect, DmabufPlane, EncodedFrame, Encoder, EncoderSettings, Gpu};
 
 use crate::rate::{cpu_rebuild_due, Ladder, LinkEstimator, RateController};
 use crate::writer::Writer;
@@ -273,6 +273,8 @@ where
         settings,
         encoder,
         pending: None,
+        accumulated_damage: Vec::new(),
+        full_damage: true,
         capture_asked: true,
         blocked_noted: false,
         frame_id: 0,
@@ -516,6 +518,10 @@ struct Session {
     encoder: VideoEncoder,
     /// The newest captured frame not yet encoded.
     pending: Option<CapturedFrame>,
+    /// Damage rectangles accumulated across captured frames since the last encode.
+    accumulated_damage: Vec<DirtyRect>,
+    /// When true, encode the whole frame instead of passing dirty rects.
+    full_damage: bool,
     capture_asked: bool,
     /// The pending frame has already counted as blocked for the rate
     /// controller.
@@ -555,6 +561,8 @@ struct Session {
 
 /// The session-wide fps ceiling; ladder levels cap below it.
 const MAX_FPS: u32 = 60;
+/// Above this many accumulated damage rects, fall back to a full-frame encode.
+const MAX_ACCUMULATED_DAMAGE: usize = 64;
 /// Still-picture refinement: at most this many re-encodes of an unchanged
 /// frame, at least this far apart.
 const MAX_REFINES: u8 = 8;
@@ -859,6 +867,23 @@ impl Session {
                         self.want_keyframe = true;
                     }
                     tracing::info!(width = size.0, height = size.1, "mirrored output resized");
+                    self.full_damage = true;
+                }
+                if image.damage.is_empty()
+                    || image.transform != 0
+                    || size != self.stream
+                    || self.accumulated_damage.len() + image.damage.len() > MAX_ACCUMULATED_DAMAGE
+                {
+                    self.full_damage = true;
+                    self.accumulated_damage.clear();
+                } else if !self.full_damage {
+                    self.accumulated_damage
+                        .extend(image.damage.iter().map(|r| DirtyRect {
+                            x: r.x,
+                            y: r.y,
+                            width: r.width,
+                            height: r.height,
+                        }));
                 }
                 self.pending = Some(image);
                 self.capture_asked = false;
@@ -1215,8 +1240,15 @@ impl Session {
         }
         let (width, height) = self.stream;
         let key = std::mem::take(&mut self.want_keyframe);
+        let dirty_rects = if key || app_limited || self.full_damage {
+            self.accumulated_damage.clear();
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.accumulated_damage)
+        };
+        self.full_damage = false;
         let t0 = Instant::now();
-        let encoded = match self.encoder.encode(frame, self.stream, key) {
+        let encoded = match self.encoder.encode(frame, self.stream, key, &dirty_rects) {
             Ok(e) => e,
             Err(e) if matches!(self.video, VideoTier::Gpu(_)) && !self.gpu_encoded => {
                 tracing::warn!(error = %format!("{e:#}"), "the first GPU encode failed; falling back to the CPU pipeline");
@@ -1475,6 +1507,7 @@ impl VideoEncoder {
         frame: &CapturedFrame,
         stream: (u32, u32),
         force_keyframe: bool,
+        dirty_rects: &[DirtyRect],
     ) -> Result<EncodedFrame> {
         match self {
             Self::Gpu(enc) => {
@@ -1500,11 +1533,12 @@ impl VideoEncoder {
                 // when the ring is reallocated (resize), so old imports are
                 // never reused.
                 let buffer_key = (frame.buffer.generation << 32) | frame.buffer.index as u64;
-                Ok(enc.encode_dmabuf_transformed(
+                Ok(enc.encode_dmabuf_with_damage(
                     buffer_key,
                     &plane,
                     frame.transform,
                     force_keyframe,
+                    dirty_rects,
                 )?)
             }
             Self::Cpu(enc) => {
@@ -1722,6 +1756,7 @@ fn encoder_settings(
         bitrate,
         framerate: fps,
         vbv_ms,
+        quality_factor: 0,
     }
 }
 

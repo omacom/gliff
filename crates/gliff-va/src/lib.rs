@@ -17,7 +17,7 @@ pub mod surface;
 pub use decoder::H264Decoder;
 pub use display::{Caps, Display};
 pub use encoder::{EncodedPacket, H264Encoder, PendingEncode};
-pub use settings::EncoderSettings;
+pub use settings::{DirtyRect, EncoderSettings};
 pub use surface::{PrimeDescriptor, PrimePlane, Surface, UsageHint};
 
 #[derive(Debug, thiserror::Error)]

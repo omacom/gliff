@@ -157,8 +157,7 @@ unsafe extern "C" fn log_info(_ctx: *mut c_void, message: *const c_char) {
 /// The H.264 High profile capabilities gliff chooses its tiers from.
 #[derive(Debug, Clone)]
 pub struct Caps {
-    /// The encode entrypoint to use, when encode is possible at all:
-    /// `VAEntrypointEncSlice` when offered, else the low-power one.
+    /// The encode entrypoint to use, when encode is possible at all.
     pub encode_entrypoint: Option<va::VAEntrypoint>,
     pub decode: bool,
     /// `VA_RC_*` bits the encode entrypoint supports.
@@ -169,6 +168,10 @@ pub struct Caps {
     pub max_height: u32,
     pub decode_max_width: u32,
     pub decode_max_height: u32,
+    /// Number of quality levels (Target Usage) reported by the driver (0 = unsupported).
+    pub quality_range: u32,
+    /// Maximum hardware dirty rectangles accepted per picture (0 = unsupported).
+    pub max_dirty_rects: u32,
 }
 
 impl Caps {
@@ -185,6 +188,8 @@ impl Caps {
             max_height: 0,
             decode_max_width: 0,
             decode_max_height: 0,
+            quality_range: 0,
+            max_dirty_rects: 0,
         };
         if !profiles.contains(&Self::PROFILE) {
             return Ok(caps);
@@ -203,10 +208,20 @@ impl Caps {
             caps.decode_max_width = values[0].unwrap_or(0);
             caps.decode_max_height = values[1].unwrap_or(0);
         }
-        // The first entrypoint that can run the way gliff drives it, else
-        // the first one offered so the failure names its shortcoming.
+        // Prefer low-power fixed-function VDEnc (`EncSliceLP`) whenever it
+        // supports bitrate-controlled encoding (HuC loaded on Intel), because
+        // it avoids EU contention and runs faster at low GPU clock. Fall back
+        // to `EncSlice` when `EncSliceLP` only offers CQP or is absent.
+        let order = match std::env::var("GLIFF_VA_ENTRYPOINT")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "slice" => [va::VAEntrypointEncSlice, va::VAEntrypointEncSliceLP],
+            _ => [va::VAEntrypointEncSliceLP, va::VAEntrypointEncSlice],
+        };
         let mut first = None;
-        for entrypoint in [va::VAEntrypointEncSlice, va::VAEntrypointEncSliceLP] {
+        for entrypoint in order {
             if !entrypoints.contains(&entrypoint) {
                 continue;
             }
@@ -218,6 +233,8 @@ impl Caps {
                     va::VAConfigAttribEncPackedHeaders,
                     va::VAConfigAttribMaxPictureWidth,
                     va::VAConfigAttribMaxPictureHeight,
+                    va::VAConfigAttribEncQualityRange,
+                    va::VAConfigAttribEncDirtyRect,
                 ],
             )?;
             let candidate = Self {
@@ -226,6 +243,8 @@ impl Caps {
                 packed_headers: values[1].unwrap_or(0),
                 max_width: values[2].unwrap_or(0),
                 max_height: values[3].unwrap_or(0),
+                quality_range: values[4].unwrap_or(0),
+                max_dirty_rects: values[5].unwrap_or(0),
                 ..caps.clone()
             };
             if candidate.can_encode().is_ok() {
@@ -241,14 +260,16 @@ impl Caps {
         | va::VA_ENC_PACKED_HEADER_PICTURE
         | va::VA_ENC_PACKED_HEADER_SLICE;
 
+    const USABLE_RC: u32 = va::VA_RC_QVBR | va::VA_RC_VBR | va::VA_RC_CBR;
+
     /// Whether the encoder can run the way gliff drives it.
     pub fn can_encode(&self) -> Result<()> {
         let Some(entrypoint) = self.encode_entrypoint else {
             return Err(Error::Unsupported("no H.264 High encode entrypoint".into()));
         };
-        if self.rate_control & va::VA_RC_CBR == 0 {
+        if self.rate_control & Self::USABLE_RC == 0 {
             return Err(Error::Unsupported(format!(
-                "H.264 encode entrypoint {} has no CBR (rate control modes {:#x})",
+                "H.264 encode entrypoint {} has no CBR/VBR/QVBR (rate control modes {:#x})",
                 entrypoint_name(entrypoint),
                 self.rate_control
             )));

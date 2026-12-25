@@ -1408,6 +1408,7 @@ fn roundtrip(
         bitrate,
         framerate: 60,
         vbv_ms: EncoderSettings::DEFAULT_VBV_MS,
+        quality_factor: 0,
     };
     let decode = decode.unwrap_or(video);
     let gpu = if video == VideoMode::Gpu || decode == VideoMode::Gpu {
@@ -1726,6 +1727,7 @@ fn pipeline(
         bitrate: EncoderSettings::default_bitrate(sw, sh, 60),
         framerate: 60,
         vbv_ms: EncoderSettings::DEFAULT_VBV_MS,
+        quality_factor: 0,
     };
     let (mut encoder, mut decoder) = match &gpu {
         Some(gpu) => (

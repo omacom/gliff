@@ -12,7 +12,7 @@ use crate::display::{Caps, Display};
 use crate::h264::annexb::{has_start_code, nal_units, NAL_IDR, NAL_PPS, NAL_SLICE, NAL_SPS};
 use crate::h264::parser::{Pps, SliceHeader, SliceType, Sps};
 use crate::h264::writer::{nal_unit, write_pps, write_slice_header, write_sps};
-use crate::settings::EncoderSettings;
+use crate::settings::{DirtyRect, EncoderSettings};
 use crate::surface::{Surface, UsageHint};
 use crate::{Error, Result};
 
@@ -42,6 +42,8 @@ struct SlotPicture {
 pub struct PendingEncode {
     idr: bool,
     _buffers: Vec<Buffer>,
+    /// Backing storage for `VAEncMiscParameterBufferDirtyRect::roi_rectangle`.
+    _dirty_rects: Option<Box<[va::VARectangle]>>,
 }
 
 pub struct H264Encoder {
@@ -68,6 +70,8 @@ pub struct H264Encoder {
     started: bool,
     pending_rate: Option<(u32, u32, u32)>,
     rate_control: u32,
+    quality_level: u32,
+    max_dirty_rects: usize,
 }
 
 impl H264Encoder {
@@ -88,6 +92,17 @@ impl H264Encoder {
             )));
         }
         let rate_control = pick_rate_control(display, caps);
+        let quality_level = pick_quality_level(
+            &display.vendor,
+            caps.quality_range,
+            std::env::var("GLIFF_TU").ok().as_deref(),
+        );
+        let dirty_enabled = std::env::var("GLIFF_DIRTY_RECTS").map_or(true, |v| v != "0");
+        let max_dirty_rects = if dirty_enabled {
+            caps.max_dirty_rects as usize
+        } else {
+            0
+        };
         let config = Config::new(
             display,
             Caps::PROFILE,
@@ -122,11 +137,13 @@ impl H264Encoder {
         let pps_nal = framed(NAL_PPS, &pps_rbsp, true);
         let sps_packed = framed(NAL_SPS, &sps_rbsp, false);
         let pps_packed = framed(NAL_PPS, &pps_rbsp, false);
-        tracing::debug!(
+        tracing::info!(
             entrypoint = crate::display::entrypoint_name(entrypoint),
+            rc = rate_control_label(rate_control),
             coded = format!("{cw}x{ch}"),
-            coded_buffer = size,
-            "va-api encoder"
+            quality_level,
+            max_dirty_rects,
+            "va-api encoder ready"
         );
         Ok(Self {
             display: display.clone(),
@@ -150,6 +167,8 @@ impl H264Encoder {
             started: false,
             pending_rate: None,
             rate_control,
+            quality_level,
+            max_dirty_rects,
         })
     }
 
@@ -184,6 +203,15 @@ impl H264Encoder {
 
     /// Encode the input surface. The caller must have finished writing it.
     pub fn submit(&mut self, force_keyframe: bool) -> Result<PendingEncode> {
+        self.submit_with_damage(force_keyframe, &[])
+    }
+
+    /// Encode the input surface with optional hardware dirty rectangles.
+    pub fn submit_with_damage(
+        &mut self,
+        force_keyframe: bool,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<PendingEncode> {
         let rate_change = self.pending_rate.take();
         if let Some((b, f, v)) = rate_change {
             self.settings.bitrate = b;
@@ -210,6 +238,17 @@ impl H264Encoder {
                 va::VAEncSequenceParameterBufferType,
                 &self.sequence_params(),
             )?);
+            if self.quality_level > 0 {
+                let ql = va::VAEncMiscParameterBufferQualityLevel {
+                    quality_level: self.quality_level,
+                    va_reserved: [0; 4],
+                };
+                buffers.push(Buffer::misc(
+                    ctx,
+                    va::VAEncMiscParameterTypeQualityLevel,
+                    &ql,
+                )?);
+            }
         }
         if !self.started || rate_change.is_some() {
             buffers.extend(self.rate_params()?);
@@ -226,6 +265,27 @@ impl H264Encoder {
                 va::VAEncPackedHeaderPicture,
                 &self.pps_packed,
                 None,
+            )?);
+        }
+        let mut dirty_box = if !idr && self.max_dirty_rects > 0 && !dirty_rects.is_empty() {
+            build_dirty_rects(
+                dirty_rects,
+                self.settings.coded_width(),
+                self.settings.coded_height(),
+                self.max_dirty_rects,
+            )
+        } else {
+            None
+        };
+        if let Some(rects) = dirty_box.as_mut() {
+            let param = va::VAEncMiscParameterBufferDirtyRect {
+                num_roi_rectangle: rects.len() as u32,
+                roi_rectangle: rects.as_mut_ptr(),
+            };
+            buffers.push(Buffer::misc(
+                ctx,
+                va::VAEncMiscParameterTypeDirtyRect,
+                &param,
             )?);
         }
         buffers.push(Buffer::new(
@@ -271,7 +331,7 @@ impl H264Encoder {
         self.poc += 1;
         self.started = true;
         if let Some((b, f, v)) = rate_change {
-            tracing::info!(
+            tracing::debug!(
                 bitrate = b,
                 framerate = f,
                 vbv_ms = v,
@@ -281,6 +341,7 @@ impl H264Encoder {
         Ok(PendingEncode {
             idr,
             _buffers: buffers,
+            _dirty_rects: dirty_box,
         })
     }
 
@@ -349,7 +410,6 @@ impl H264Encoder {
         // SAFETY: plain C structs; every field accepts zero.
         let mut rc: va::VAEncMiscParameterRateControl = unsafe { std::mem::zeroed() };
         rc.bits_per_second = s.bitrate;
-        rc.target_percentage = 100;
         rc.window_size = s.vbv_ms;
         // SAFETY: writing bitfields of a zeroed union member.
         unsafe {
@@ -358,8 +418,32 @@ impl H264Encoder {
                 rc.rc_flags.bits.set_disable_bit_stuffing(1);
             }
         }
-        if self.rate_control == va::VA_RC_VBR {
-            rc.initial_qp = I965_VBR_INITIAL_QP;
+        let ihd = self.display.vendor.contains("iHD");
+        match self.rate_control {
+            va::VA_RC_QVBR => {
+                let qf = s.effective_quality_factor();
+                rc.target_percentage = 85;
+                rc.quality_factor = qf;
+                rc.initial_qp = qf.clamp(14, 30);
+                rc.min_qp = 16;
+                rc.max_qp = 42;
+            }
+            va::VA_RC_VBR if ihd => {
+                rc.target_percentage = 80;
+                rc.initial_qp = s.effective_quality_factor().clamp(14, 30);
+                rc.min_qp = 16;
+                rc.max_qp = 42;
+            }
+            va::VA_RC_VBR => {
+                rc.target_percentage = 100;
+                rc.initial_qp = I965_VBR_INITIAL_QP;
+            }
+            _ => {
+                rc.target_percentage = 100;
+                if ihd {
+                    rc.min_qp = 16;
+                }
+            }
         }
         // SAFETY: as above.
         let mut fr: va::VAEncMiscParameterFrameRate = unsafe { std::mem::zeroed() };
@@ -528,24 +612,158 @@ pub(crate) fn parameter_sets(s: &EncoderSettings) -> (Sps, Pps) {
     let pps = Pps {
         entropy_coding_mode: true,
         deblocking_filter_control_present: true,
+        transform_8x8_mode: true,
         pic_init_qp_minus26: PIC_INIT_QP as i8 - 26,
         ..Default::default()
     };
     (sps, pps)
 }
 
-/// CBR, except on the verified Haswell i965 path. Its rate control may
-/// not pad the stream with bit stuffing off, and then logs "Unrepairable
-/// overflow!" on near-static content; VBR needs no padding, at a sharper
-/// starting QP than the driver's default.
+/// Align, clamp, and merge damage rectangles to at most `max_rects` regions
+/// for `VAEncMiscParameterBufferDirtyRect`. Returns `None` when the damage
+/// covers at least 75% of the coded picture.
+fn build_dirty_rects(
+    rects: &[DirtyRect],
+    coded_w: u32,
+    coded_h: u32,
+    max_rects: usize,
+) -> Option<Box<[va::VARectangle]>> {
+    if max_rects == 0 || rects.is_empty() || coded_w == 0 || coded_h == 0 {
+        return None;
+    }
+    let cw = coded_w as i32;
+    let ch = coded_h as i32;
+    let mut boxes: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(rects.len());
+    for r in rects {
+        if r.width <= 0 || r.height <= 0 {
+            continue;
+        }
+        let x0 = (r.x.clamp(0, cw)) & !15;
+        let y0 = (r.y.clamp(0, ch)) & !15;
+        let x1 = ((r.x.saturating_add(r.width)).clamp(0, cw) + 15) & !15;
+        let y1 = ((r.y.saturating_add(r.height)).clamp(0, ch) + 15) & !15;
+        let x1 = x1.min(cw);
+        let y1 = y1.min(ch);
+        if x1 > x0 && y1 > y0 {
+            boxes.push((x0, y0, x1, y1));
+        }
+    }
+    if boxes.is_empty() {
+        return None;
+    }
+    while boxes.len() > max_rects {
+        let mut best = (0usize, 1usize, i64::MAX);
+        for i in 0..boxes.len() {
+            for j in (i + 1)..boxes.len() {
+                let a = boxes[i];
+                let b = boxes[j];
+                let u = (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
+                let area = |r: (i32, i32, i32, i32)| i64::from(r.2 - r.0) * i64::from(r.3 - r.1);
+                let waste = area(u) - area(a) - area(b);
+                if waste < best.2 {
+                    best = (i, j, waste);
+                }
+            }
+        }
+        let b = boxes.remove(best.1);
+        let a = &mut boxes[best.0];
+        *a = (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
+    }
+    let total_area: u64 = boxes
+        .iter()
+        .map(|&(x0, y0, x1, y1)| (x1 - x0) as u64 * (y1 - y0) as u64)
+        .sum();
+    let frame_area = u64::from(coded_w) * u64::from(coded_h);
+    if total_area * 4 >= frame_area * 3 {
+        return None;
+    }
+    let out: Vec<va::VARectangle> = boxes
+        .into_iter()
+        .map(|(x0, y0, x1, y1)| va::VARectangle {
+            x: x0 as i16,
+            y: y0 as i16,
+            width: (x1 - x0) as u16,
+            height: (y1 - y0) as u16,
+        })
+        .collect();
+    Some(out.into_boxed_slice())
+}
+
+/// Choose the quality level (Target Usage). On Intel iHD a higher level is
+/// faster and the fastest one is the default. Other drivers keep their own
+/// default, because the scale differs (i965 gen7 calls level 2 low quality).
+/// `forced` is `GLIFF_TU`, which overrides.
+fn pick_quality_level(vendor: &str, range: u32, forced: Option<&str>) -> u32 {
+    if range <= 1 {
+        return 0;
+    }
+    if let Some(Ok(n)) = forced.map(str::parse::<u32>) {
+        return if n == 0 { 0 } else { n.clamp(1, range) };
+    }
+    if vendor.contains("iHD") {
+        range
+    } else {
+        0
+    }
+}
+
+fn rate_control_label(rc: u32) -> &'static str {
+    match rc {
+        va::VA_RC_QVBR => "QVBR",
+        va::VA_RC_VBR => "VBR",
+        va::VA_RC_CBR => "CBR",
+        _ => "other",
+    }
+}
+
+/// Pick the best rate-control mode for the driver:
+/// - `GLIFF_RC=qvbr|vbr|cbr` overrides when supported.
+/// - Intel iHD: prefer QVBR, then VBR, because iHD CBR ignores
+///   `disable_bit_stuffing` and pads static frames to the full bitrate ceiling.
+/// - Intel Haswell i965: VBR (avoids CBR overflow spam).
+/// - Other drivers (AMD radeonsi): CBR, falling back to VBR/QVBR.
 fn pick_rate_control(display: &Display, caps: &Caps) -> u32 {
-    let vbr = use_i965_vbr(&display.vendor, caps.rate_control);
-    let choice = if vbr { va::VA_RC_VBR } else { va::VA_RC_CBR };
+    let forced = std::env::var("GLIFF_RC")
+        .ok()
+        .map(|s| s.to_ascii_lowercase());
+    let choice = choose_rate_control(&display.vendor, caps.rate_control, forced.as_deref());
     tracing::info!(
-        mode = if vbr { "VBR" } else { "CBR" },
+        mode = rate_control_label(choice),
         "va-api encoder rate control"
     );
     choice
+}
+
+fn choose_rate_control(vendor: &str, supported: u32, forced: Option<&str>) -> u32 {
+    if let Some(name) = forced {
+        let want = match name {
+            "qvbr" => va::VA_RC_QVBR,
+            "vbr" => va::VA_RC_VBR,
+            "cbr" => va::VA_RC_CBR,
+            _ => 0,
+        };
+        if want != 0 && supported & want != 0 {
+            return want;
+        }
+    }
+    if vendor.contains("iHD") {
+        if supported & va::VA_RC_QVBR != 0 {
+            return va::VA_RC_QVBR;
+        }
+        if supported & va::VA_RC_VBR != 0 {
+            return va::VA_RC_VBR;
+        }
+    }
+    if use_i965_vbr(vendor, supported) {
+        return va::VA_RC_VBR;
+    }
+    if supported & va::VA_RC_CBR != 0 {
+        va::VA_RC_CBR
+    } else if supported & va::VA_RC_QVBR != 0 {
+        va::VA_RC_QVBR
+    } else {
+        va::VA_RC_VBR
+    }
 }
 
 fn use_i965_vbr(vendor: &str, supported: u32) -> bool {
@@ -578,5 +796,88 @@ mod driver_tests {
             "Intel i965 driver for Intel(R) Haswell",
             va::VA_RC_CBR
         ));
+    }
+
+    #[test]
+    fn only_ihd_is_moved_off_its_default_quality_level() {
+        assert_eq!(pick_quality_level("Intel iHD driver", 7, None), 7);
+        assert_eq!(pick_quality_level("Intel iHD driver", 7, Some("1")), 1);
+        for vendor in [
+            "Intel i965 driver for Intel(R) Ivybridge Mobile",
+            "Mesa Gallium",
+        ] {
+            assert_eq!(pick_quality_level(vendor, 2, None), 0);
+        }
+    }
+
+    #[test]
+    fn ihd_prefers_qvbr_then_vbr_over_cbr() {
+        assert_eq!(
+            choose_rate_control(
+                "Intel iHD driver",
+                va::VA_RC_CBR | va::VA_RC_VBR | va::VA_RC_QVBR,
+                None
+            ),
+            va::VA_RC_QVBR
+        );
+        assert_eq!(
+            choose_rate_control("Intel iHD driver", va::VA_RC_CBR | va::VA_RC_VBR, None),
+            va::VA_RC_VBR
+        );
+        assert_eq!(
+            choose_rate_control(
+                "Intel iHD driver",
+                va::VA_RC_CBR | va::VA_RC_QVBR,
+                Some("cbr")
+            ),
+            va::VA_RC_CBR
+        );
+        assert_eq!(
+            choose_rate_control("Mesa Gallium", va::VA_RC_CBR | va::VA_RC_VBR, None),
+            va::VA_RC_CBR
+        );
+    }
+
+    #[test]
+    fn dirty_rects_align_merge_and_skip_full_frame() {
+        let small = [
+            DirtyRect {
+                x: 5,
+                y: 7,
+                width: 20,
+                height: 18,
+            },
+            DirtyRect {
+                x: 500,
+                y: 400,
+                width: 30,
+                height: 30,
+            },
+        ];
+        let out = build_dirty_rects(&small, 1920, 1088, 4).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].x, 0);
+        assert_eq!(out[0].y, 0);
+        assert_eq!(out[0].width % 16, 0);
+        assert_eq!(out[0].height % 16, 0);
+
+        let many: Vec<DirtyRect> = (0..6)
+            .map(|i| DirtyRect {
+                x: i * 100,
+                y: 0,
+                width: 32,
+                height: 32,
+            })
+            .collect();
+        let merged = build_dirty_rects(&many, 1920, 1088, 4).unwrap();
+        assert_eq!(merged.len(), 4);
+
+        let full = [DirtyRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }];
+        assert!(build_dirty_rects(&full, 1920, 1088, 4).is_none());
     }
 }

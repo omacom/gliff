@@ -53,9 +53,13 @@ back with the SPS and PPS in front. The encoder still prepends its own copy
 when a driver leaves them out.
 
 ### Rate control
-`VAConfigAttribRateControl` reports CQP | CBR | VBR | QVBR; gliff uses CBR
-with `disable_frame_skip` and `disable_bit_stuffing` set, a `window_size`
-of the rate controller's VBV and an HRD buffer of the same size. A rate
+`VAConfigAttribRateControl` reports CQP | CBR | VBR | QVBR. gliff takes QVBR,
+then VBR, on iHD, whose CBR pads still frames to the full bitrate, VBR on
+Haswell i965, and CBR elsewhere. It sets `disable_frame_skip` (with
+`disable_bit_stuffing` under CBR), a `window_size` of the rate controller's
+VBV and an HRD buffer of the same size. `GLIFF_RC=qvbr|vbr|cbr` overrides the
+mode, `GLIFF_QUALITY` the QVBR quality factor and `GLIFF_TU` the quality
+level, which gliff sets to the fastest one on iHD only. A rate
 change re-sends the three misc buffers with the next frame and takes effect
 at once (`gliff-probe roundtrip --adapt`).
 
@@ -94,8 +98,9 @@ iHD, from the Mesa and libva sources; they are the first things to check, in
 that probe order, when a new generation fails:
 
 - **Entrypoint.** On Gen12 and later iHD offers `VAEntrypointEncSliceLP`
-  (VDEnc) for H.264, which gliff takes when `EncSlice` is absent. CBR on it
-  needs the HuC firmware; a FAIL with "no CBR" means `dmesg | grep -i huc`.
+  (VDEnc) for H.264, which gliff prefers when it offers bitrate control
+  (`GLIFF_VA_ENTRYPOINT=slice` forces `EncSlice`). Bitrate control on it needs
+  the HuC firmware; a FAIL with "no CBR" means `dmesg | grep -i huc`.
 - **Packed headers.** iHD requires them and gliff always supplies them.
 - **The hand-off.** iHD exports NV12 with a Y-tiled or Tile4 modifier; ANV
   must import it with STORAGE for the direct path, else the copy path runs.
