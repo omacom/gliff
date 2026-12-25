@@ -129,6 +129,13 @@ where
     tracing::info!(output = %output.name, output.width, output.height, headless = output.is_headless(), "session output ready");
 
     let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
+    let video = if output.is_headless() && video.needs_cpu_for_headless(output.width, output.height)
+    {
+        tracing::warn!("using CPU video for a large Ivy Bridge headless output");
+        VideoTier::Cpu
+    } else {
+        video
+    };
     let codec = Codec::H264;
     writer
         .write_msg(&ServerMsg::HelloAck {
@@ -287,6 +294,7 @@ where
         ladder,
         base_stream: stream,
         base_chroma: chroma,
+        full_chroma: cfg.full_chroma,
         sent_fps_cap: start_fps,
         cursor_shape_id: 0,
     };
@@ -547,6 +555,7 @@ struct Session {
     /// The chroma the handshake negotiated; a ladder level may reduce the
     /// active `chroma` to Single420.
     base_chroma: ChromaMode,
+    full_chroma: bool,
     /// The fps cap in the last StreamConfig, so a pace-only level change
     /// still reaches the client.
     sent_fps_cap: u32,
@@ -744,6 +753,24 @@ impl Session {
         // Hyprland applies the mode asynchronously and may round the scale
         // so the logical size is whole; wait for it and use what it chose.
         let applied = self.wait_for_mode(width, height, scale).await;
+        if !same_size && self.video.needs_cpu_for_headless(width, height) {
+            tracing::warn!(
+                width,
+                height,
+                "switching to CPU video for a large Ivy Bridge headless output"
+            );
+            self.output.width = width;
+            self.output.height = height;
+            self.output.scale = applied;
+            self.base_stream = (width, height);
+            if !self.full_chroma && self.can_drop_aux() {
+                self.base_chroma = ChromaMode::Single420;
+                self.chroma = ChromaMode::Single420;
+            }
+            self.fall_back_to_cpu()?;
+            self.inject(self.output.logical_extent());
+            return Ok(());
+        }
         if !same_size {
             let base = EncoderSettings::fit_extent(width, height, self.encoder_max);
             if base != (width, height) {
@@ -1285,6 +1312,15 @@ impl Session {
     }
 }
 
+// On Ivy Bridge, i965 can block indefinitely inside a large headless encode,
+// including in single-stream mode. Avoid submitting the frame in the first
+// place: a blocked driver call also prevents the session from handling SIGTERM.
+fn ivy_bridge_headless_limit(vendor: &str, width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) > 1920 * 1080
+        && vendor.contains("i965")
+        && vendor.contains("Ivybridge")
+}
+
 /// The selected video pipeline: Vulkan compute and VA-API on the GPU, or
 /// OpenH264 on the CPU for machines without them.
 enum VideoTier {
@@ -1293,6 +1329,10 @@ enum VideoTier {
 }
 
 impl VideoTier {
+    fn needs_cpu_for_headless(&self, width: u32, height: u32) -> bool {
+        matches!(self, Self::Gpu(gpu) if ivy_bridge_headless_limit(&gpu.va.vendor, width, height))
+    }
+
     /// Open the requested tier. In `Gpu` mode a machine without Vulkan
     /// compute or a VA-API H.264 encoder falls back to the CPU instead of
     /// failing; a GPU whose encoder cannot then be created falls back in
@@ -2159,6 +2199,21 @@ mod tests {
             ..caps
         };
         assert!(stream_limit((4096, 4096), &bad).is_err());
+    }
+
+    #[test]
+    fn ivy_bridge_avoids_large_headless_encodes_only_on_i965() {
+        let vendor = "Intel i965 driver for Intel(R) Ivybridge Mobile - 2.4.5";
+        assert!(ivy_bridge_headless_limit(vendor, 2520, 1680));
+        assert!(ivy_bridge_headless_limit(vendor, 1680, 2520));
+        assert!(!ivy_bridge_headless_limit(vendor, 1920, 1080));
+        assert!(!ivy_bridge_headless_limit(vendor, 1366, 768));
+        assert!(!ivy_bridge_headless_limit(
+            "Intel i965 driver for Intel(R) Haswell",
+            2520,
+            1680
+        ));
+        assert!(!ivy_bridge_headless_limit("Ivybridge", 2520, 1680));
     }
 
     #[test]
