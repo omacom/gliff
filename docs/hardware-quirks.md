@@ -1,14 +1,6 @@
 # Hardware and driver quirks
 
-gliff runs its pixel work in Vulkan compute and its H.264 codec through
-VA-API, with a CPU fallback (OpenH264 in `gliff-sw`) for machines without
-the codec: in the default `--video gpu` mode a failed device open, a VA-API
-driver without H.264 High encode (or decode, on the client), decoded
-surfaces Vulkan cannot import (on the client), a failure to create the
-encoder, or a failed first encode drops to the CPU tier with a log line,
-and `--video cpu` / `GLIFF_VIDEO=cpu` forces it. Driver behaviour
-differs, so this file records what we have found and where more testing is
-needed. The detailed findings come from AMD:
+gliff runs its pixel work in Vulkan compute. Both ends open a VA-API display. The server selects Vulkan Video H.264 encoding when the VA-API capabilities lack a usable encoder and Vulkan Video exposes one. The client decodes through VA-API. In the default `--video gpu` mode, either end falls back to OpenH264 on the CPU when it cannot use its GPU codec. On the client, Vulkan also has to import the decoder's surfaces. Set `--video cpu` or `GLIFF_VIDEO=cpu` to force the CPU path. Driver behaviour differs, so this file records what we have found and where more testing is needed. The initial findings come from AMD:
 
 - GPU: AMD Radeon RX 7600 (Navi 33) and Granite Ridge iGPU (Ryzen 9 9955HX).
   Drivers: Mesa RADV 26.2 for compute, Mesa `radeonsi` VA-API 26.2 (libva
@@ -177,9 +169,7 @@ Found on a GeForce RTX 5070 Ti, driver 610.57.04, Hyprland on DP-1 at
   linear modifiers and no linear one, and `gbm_bo_map` fails on them
   (`ENOENT`), so the CPU tier captures into wl_shm buffers instead and the
   compositor does the readback. The GPU tier imports the tiled dmabuf.
-- **NVDEC decode does not work yet.** Its exported surfaces are two dmabuf
-  objects, which the decoder import does not take (`gliff-probe roundtrip`
-  stops at the first decode). Only the server side was tested here.
+- **NVDEC decode depends on the driver and stream size.** The client can import NVDEC's separate dmabuf planes into Vulkan. On an RTX 4060 Max-Q with driver 615.78.08 and `libva-nvidia-driver` 0.0.18, gliff 0.4.2 passed GPU encode/decode round-trips at 2560x1600, 1920x1080 and 640x360. Those were synthetic probes. With gliff 0.4.3, two GB10 systems each served a live desktop with GPU encoding. GB10 client decode sometimes showed pixels from an earlier frame under load. An RTX 3090 report also records [wrong colours at some stream sizes](https://github.com/omacom/gliff/issues/77). See the [RTX 4060 and GB10 reports](https://github.com/omacom/gliff/issues/124).
 
 ## Not yet tested anywhere
 - Intel generations between Haswell and Panther Lake.
