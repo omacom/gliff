@@ -58,6 +58,9 @@ struct Cli {
     /// to open a tab for each.
     #[arg(long)]
     connect: Vec<String>,
+    /// Give each tab its own ssh connection, bypassing ControlMaster.
+    #[arg(long)]
+    dedicated_ssh: bool,
     /// Remote gliff-server path.
     #[arg(long, default_value = "gliff-server")]
     server_bin: String,
@@ -274,6 +277,9 @@ fn endpoints_from_cli(cli: &Cli) -> Vec<Endpoint> {
 fn ssh_endpoint(cli: &Cli, host: &str) -> Endpoint {
     let mut t = SshTarget::new(host.to_string());
     t.server_bin = cli.server_bin.clone();
+    if cli.dedicated_ssh {
+        t.ssh_args.extend(["-o".into(), "ControlPath=none".into()]);
+    }
     t.server_args = match (&cli.output, cli.headless) {
         (Some(name), _) => vec!["--output".into(), name.clone()],
         (None, true) => vec!["--headless".into()],
@@ -2581,6 +2587,22 @@ fn device_scale(ui: &App) -> f64 {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn dedicated_ssh_is_opt_in() {
+        let cli = Cli::parse_from(["gliff", "host"]);
+        let [Endpoint::Ssh(default)] = &endpoints_from_cli(&cli)[..] else {
+            panic!("expected an ssh endpoint");
+        };
+        assert!(default.ssh_args.is_empty());
+
+        let cli = Cli::parse_from(["gliff", "--dedicated-ssh"]);
+        let Endpoint::Ssh(tab) = ssh_endpoint(&cli, "host") else {
+            panic!("expected an ssh endpoint");
+        };
+        assert_eq!(tab.ssh_args, ["-o", "ControlPath=none"]);
+        assert_eq!(tab.server_args, default.server_args);
+    }
 
     type Input = tokio::sync::mpsc::UnboundedReceiver<clipboard::ToWorker>;
 

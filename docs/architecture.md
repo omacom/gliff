@@ -69,7 +69,10 @@ Every crate with `unsafe` documents the safety requirements at each block.
 
 - **SSH is the only transport.** The server opens no port in production; the
   client spawns `ssh -T host gliff-server --stdio` and the protocol runs over
-  that pipe. `--listen`/`--connect` exist for local development only and have no
+  that pipe. By default ssh follows the user's connection sharing settings.
+  With `--dedicated-ssh`, the client passes `-o ControlPath=none` so a file
+  copy on a shared connection cannot queue ahead of frames and key presses.
+  `--listen`/`--connect` exist for local development only and have no
   auth. Each frame is a header (body and payload lengths), a CBOR message with
   numeric keys, then any payload; large video and cursor payloads ride outside
   the CBOR body so the encoder output is sent with `write_vectored` and read
