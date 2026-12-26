@@ -53,7 +53,7 @@ impl Queue {
                     ServerMsg::CursorShape { .. } | ServerMsg::CursorPos { .. }
                 )
             }),
-            ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } => {
+            ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } | ServerMsg::AppTitle { .. } => {
                 self.packets.retain(|(queued, _)| {
                     std::mem::discriminant(queued) != std::mem::discriminant(&msg)
                 });
@@ -64,7 +64,8 @@ impl Queue {
             | ServerMsg::ClipboardRequest { .. }
             | ServerMsg::ClipboardData { .. }
             | ServerMsg::ClipboardAck { .. }
-            | ServerMsg::ClipboardAbort { .. } => {}
+            | ServerMsg::ClipboardAbort { .. }
+            | ServerMsg::AppClosed => {}
             ServerMsg::Error { .. } => {}
             _ => unreachable!("unsupported queued server message"),
         }
@@ -263,6 +264,24 @@ mod tests {
             ServerMsg::StreamConfig { width: 1799, .. }
         ));
         assert!(!queue.video_ready());
+    }
+
+    #[test]
+    fn app_titles_coalesce_but_the_close_always_waits() {
+        let mut queue = Queue::default();
+        for title in ["a", "b"] {
+            queue.push(
+                ServerMsg::AppTitle {
+                    title: title.into(),
+                },
+                Vec::new(),
+            );
+        }
+        queue.push(ServerMsg::AppClosed, Vec::new());
+        queue.push(ServerMsg::AppClosed, Vec::new());
+        assert_eq!(queue.packets.len(), 3);
+        assert!(matches!(&queue.packets[0].0, ServerMsg::AppTitle { title } if title == "b"));
+        assert!(matches!(queue.packets[2].0, ServerMsg::AppClosed));
     }
 
     #[test]
