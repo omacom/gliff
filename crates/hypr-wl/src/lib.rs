@@ -147,6 +147,8 @@ pub struct OutputInfo {
     pub transform: u32,
     pub refresh_mhz: i32,
     pub done: bool,
+    /// The `wl_registry` name of the output's global.
+    pub global: u32,
 }
 
 impl OutputInfo {
@@ -174,18 +176,40 @@ impl Outputs {
     where
         D: Dispatch<WlOutput, ()> + 'static,
     {
-        let mut list = Vec::new();
         let names: Vec<u32> = globals.contents().with_list(|l| {
             l.iter()
                 .filter(|g| g.interface == WlOutput::interface().name)
                 .map(|g| g.name)
                 .collect()
         });
+        let mut outputs = Self { list: Vec::new() };
         for name in names {
-            let output: WlOutput = globals.registry().bind(name, 4, qh, ());
-            list.push((output, OutputInfo::default()));
+            outputs.add(globals.registry(), name, qh);
         }
-        Ok(Self { list })
+        Ok(outputs)
+    }
+
+    /// Bind an output global announced after [`Outputs::bind`].
+    pub fn add<D>(&mut self, registry: &WlRegistry, global: u32, qh: &QueueHandle<D>)
+    where
+        D: Dispatch<WlOutput, ()> + 'static,
+    {
+        let output: WlOutput = registry.bind(global, 4, qh, ());
+        self.list.push((
+            output,
+            OutputInfo {
+                global,
+                ..OutputInfo::default()
+            },
+        ));
+    }
+
+    /// Forget an output whose global went away.
+    pub fn remove(&mut self, global: u32) {
+        if let Some(at) = self.list.iter().position(|(_, i)| i.global == global) {
+            let (output, _) = self.list.remove(at);
+            output.release();
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&(WlOutput, OutputInfo)> {
