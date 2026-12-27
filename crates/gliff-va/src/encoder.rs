@@ -534,10 +534,11 @@ pub(crate) fn parameter_sets(s: &EncoderSettings) -> (Sps, Pps) {
     (sps, pps)
 }
 
-/// CBR, except on the verified Haswell i965 path. Its rate control may
-/// not pad the stream with bit stuffing off, and then logs "Unrepairable
-/// overflow!" on near-static content; VBR needs no padding, at a sharper
-/// starting QP than the driver's default.
+/// CBR, except on the verified Haswell and Ivy Bridge i965 paths. Its rate
+/// control may not pad the stream with bit stuffing off, and then logs
+/// "Unrepairable overflow!" on near-static content; VBR needs no padding,
+/// at a sharper starting QP than the driver's default. On Ivy Bridge CBR
+/// also starts a first keyframe too coarse for `gliff-probe pipeline`.
 fn pick_rate_control(display: &Display, caps: &Caps) -> u32 {
     let vbr = use_i965_vbr(&display.vendor, caps.rate_control);
     let choice = if vbr { va::VA_RC_VBR } else { va::VA_RC_CBR };
@@ -549,8 +550,9 @@ fn pick_rate_control(display: &Display, caps: &Caps) -> u32 {
 }
 
 fn use_i965_vbr(vendor: &str, supported: u32) -> bool {
+    let generation = vendor.to_ascii_lowercase();
     vendor.contains("i965")
-        && vendor.to_ascii_lowercase().contains("haswell")
+        && (generation.contains("haswell") || generation.contains("ivybridge"))
         && supported & va::VA_RC_VBR != 0
 }
 
@@ -561,10 +563,12 @@ mod driver_tests {
     #[test]
     fn vbr_is_limited_to_the_verified_driver_and_generation() {
         let supported = va::VA_RC_CBR | va::VA_RC_VBR;
-        assert!(use_i965_vbr(
+        for vendor in [
             "Intel i965 driver for Intel(R) Haswell Mobile",
-            supported
-        ));
+            "Intel i965 driver for Intel(R) Ivybridge Mobile",
+        ] {
+            assert!(use_i965_vbr(vendor, supported));
+        }
         for vendor in [
             "Intel i965 driver for Intel(R) Broadwell",
             "Intel i965 driver for Intel(R) Skylake",
