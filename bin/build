@@ -14,7 +14,7 @@ fi
 # gliff links against (Arch ships them with the libraries). Everything present
 # means nothing to do, which is always the case under makepkg. A build with
 # arguments, such as -p for one crate, only runs cargo.
-if [ $# -eq 0 ] && command -v pacman >/dev/null 2>&1; then
+if [ "$(uname -s)" != Darwin ] && [ $# -eq 0 ] && command -v pacman >/dev/null 2>&1; then
   need="gcc pkgconf gtk4>=4.14 libadwaita>=1.5 libva>=2.20 libdrm libxkbcommon wayland dbus vulkan-icd-loader"
   if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
     need="rust $need"
@@ -50,4 +50,7 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
+if [ "$(uname -s)" = Darwin ]; then
+  set -- -p gliff -p gliff-server "$@"
+fi
 cargo build --release --locked "$@"
