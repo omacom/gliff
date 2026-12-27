@@ -40,11 +40,14 @@ struct Cli {
     allow_remote: bool,
     /// Mirror an existing output: a name like `DP-1`, or `auto` for the
     /// focused one (the default; falls back to a headless output when no
-    /// monitor is available).
-    #[arg(long, conflicts_with = "headless")]
+    /// monitor is available). With --headless, the named output is a
+    /// persistent virtual screen, created if it does not exist.
+    #[arg(long)]
     output: Option<String>,
-    /// Create a dedicated headless output sized and scaled to the client
-    /// window instead of mirroring.
+    /// Give the client a virtual output sized and scaled to its window
+    /// instead of mirroring. The virtual output is removed on disconnect
+    /// unless --output names it, which keeps it (and its workspaces) for
+    /// the next connection.
     #[arg(long)]
     headless: bool,
     /// Hyprland instance signature (default: newest).
@@ -98,11 +101,12 @@ fn main() -> Result<()> {
     let render_node = hypr_capture::render_node_for_target(cli.render_node.as_deref(), &target);
     let cfg = session::Config {
         target,
-        output: if cli.headless {
+        output: if cli.headless && cli.output.is_none() {
             None
         } else {
             Some(cli.output.clone().unwrap_or_else(|| "auto".into()))
         },
+        headless: cli.headless,
         render_node,
         low_bandwidth: cli.low_bandwidth,
         bitrate: cli.bitrate,
