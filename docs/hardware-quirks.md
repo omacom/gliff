@@ -87,11 +87,9 @@ The Intel path uses Mesa ANV for the Vulkan compute stages and
 Skylake on, including Lunar Lake, Battlemage and Panther Lake. Vulkan Video
 is not used, so no `ANV_DEBUG` flags are needed.
 
-It has run on Panther Lake (Xe3): `gliff-probe gpu`, `surfaces`,
-`roundtrip` and `pipeline` pass, and so does `scripts/e2e.sh`. Earlier
-generations are not yet run. The items below are what the code expects of
-iHD, from the Mesa and libva sources; they are the first things to check, in
-that probe order, when a new generation fails:
+On Panther Lake (Xe3), `gliff-probe gpu`, `surfaces`, `roundtrip` and `pipeline` pass, as does `scripts/e2e.sh`. The Tiger Lake results are below. In an earlier [Meteor Lake report](https://github.com/omacom/gliff/issues/140) on gliff 0.4.2, Mesa 26.2.5 and iHD 26.3.5, the rotated GPU pipeline at e2e step 7b scored 26.5 dB in all three runs that reached it.
+
+The items below describe what the code expects of iHD, from the Mesa and libva sources. Check them in probe order when a new generation fails.
 
 - **Entrypoint.** On Gen12 and later iHD offers `VAEntrypointEncSliceLP`
   (VDEnc) for H.264, which gliff takes when `EncSlice` is absent. CBR on it
@@ -108,6 +106,18 @@ that probe order, when a new generation fails:
   ffmpeg's convention (NAL header bits plus the unescaped header bits).
 - **Coded buffer status.** `VA_CODED_BUF_STATUS_*` bits are logged; a
   `BAD_BITSTREAM` status fails the encode and the server falls back to CPU.
+
+Tiger Lake (Iris Xe, TGL GT2 in an i7-11370H) with gliff 0.5.1, Hyprland 0.57.2, Mesa 26.3.1 and iHD 26.3.5.
+
+- **Probes.** `gliff-probe gpu`, `surfaces` and `roundtrip` pass. The
+  entrypoint is `VAEntrypointEncSlice`, rate control CQP | CBR | VBR | VCM |
+  ICQ | QVBR | AVBR, packed headers 0x1f, maximum 4096x4096. iHD exports
+  NV12 with modifier 0x100000000000002 and ANV imports it with STORAGE, so
+  the direct split path runs (Y 79.7 dB, UV 79.4 dB). `roundtrip` ran at
+  93.0 fps end to end with a minimum of 51.7 dB.
+- **A session.** As the server of a 1366x768 headless session for an Ivy
+  Bridge client it stayed on the GPU tier.
+- **`pipeline` depends on the frame.** A 2520x1680 desktop frame scored 41.4 dB. Hyprland's detailed default wallpaper at 1280x800 scored 34.2 dB on the GPU in all ten standalone probe runs (keyframe 67007 + 57352 bytes), below the 35 dB GPU threshold. The CPU tier scored 33.3 dB on the same frame. In three separate runs of `scripts/e2e.sh`, the GPU pipeline failed once at step 2 and twice at step 7c (the odd-sized output). The probe displayed 35.0 dB each time and requires the unrounded score to exceed 35 dB.
 
 ## Intel Haswell (hasvk + i965)
 
@@ -181,8 +191,9 @@ Found on a GeForce RTX 5070 Ti, driver 610.57.04, Hyprland on DP-1 at
   objects, which the decoder import does not take (`gliff-probe roundtrip`
   stops at the first decode). Only the server side was tested here.
 
-## Not yet tested anywhere
-- Intel generations between Haswell and Panther Lake.
+## Where more testing is needed
+
+- Broader Intel probe and end-to-end coverage between Haswell and Panther Lake. In addition to the Tiger Lake and Meteor Lake results above, reports cover [Skylake server probes](https://github.com/omacom/gliff/issues/120) and [Lunar Lake client decoding](https://github.com/omacom/gliff/issues/51).
 - Baseline-profile streams (the CPU tier's output) through the VA-API High
   decode config: radeonsi accepts them, and so does iHD on Panther Lake
   (the e2e cpu-server -> gpu-client case); other drivers are unverified.
