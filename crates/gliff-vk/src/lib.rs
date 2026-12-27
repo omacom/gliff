@@ -34,7 +34,7 @@ pub mod pipeline;
 mod vkenc;
 
 pub use device::{Gpu, VkEncodeInfo};
-pub use gliff_va::EncoderSettings;
+pub use gliff_va::{DirtyRect, EncoderSettings};
 pub use image::{DmabufPlane, ExportedDmabuf};
 pub use pipeline::{
     decode_import_supported, split_into_surface, Decoder, DisplayFrame, EncodedFrame, Encoder,

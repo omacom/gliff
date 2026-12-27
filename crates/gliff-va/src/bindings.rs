@@ -4167,3 +4167,26 @@ pub struct _VADRMPRIMESurfaceDescriptor__bindgen_ty_2 {
     pub pitch: [u32; 4usize],
 }
 pub type VADRMPRIMESurfaceDescriptor = _VADRMPRIMESurfaceDescriptor;
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct VAEncMiscParameterBufferQualityLevel {
+    pub quality_level: u32,
+    pub va_reserved: [u32; 4usize],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct VARectangle {
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct VAEncMiscParameterBufferDirtyRect {
+    pub num_roi_rectangle: u32,
+    pub roi_rectangle: *mut VARectangle,
+}

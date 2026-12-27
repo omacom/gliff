@@ -21,7 +21,7 @@ use crate::device::{Commands, Gpu, Timeline};
 use crate::image::{DmabufPlane, ExportedDmabuf, HostBuffer, Image};
 use crate::vkenc::{self, VkH264Encoder};
 use crate::{Error, Result};
-use gliff_va::{EncodedPacket, EncoderSettings, H264Decoder, H264Encoder};
+use gliff_va::{DirtyRect, EncodedPacket, EncoderSettings, H264Decoder, H264Encoder};
 
 pub struct EncodedFrame {
     pub main: Vec<u8>,
@@ -141,9 +141,11 @@ impl Stream {
         }
     }
 
-    fn submit(&mut self, force_keyframe: bool) -> Result<Pending> {
+    fn submit(&mut self, force_keyframe: bool, dirty_rects: &[DirtyRect]) -> Result<Pending> {
         Ok(match self {
-            Self::Va { enc, .. } => Pending::Va(enc.submit(force_keyframe)?),
+            Self::Va { enc, .. } => {
+                Pending::Va(enc.submit_with_damage(force_keyframe, dirty_rects)?)
+            }
             Self::Vk { enc, .. } => Pending::Vk(enc.submit(force_keyframe)?),
         })
     }
@@ -242,6 +244,18 @@ impl Encoder {
         transform: u32,
         force_keyframe: bool,
     ) -> Result<EncodedFrame> {
+        self.encode_dmabuf_with_damage(key, plane, transform, force_keyframe, &[])
+    }
+
+    /// Encode with optional hardware dirty rectangles from compositor damage.
+    pub fn encode_dmabuf_with_damage(
+        &mut self,
+        key: u64,
+        plane: &DmabufPlane,
+        transform: u32,
+        force_keyframe: bool,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedFrame> {
         if !self.imports.contains_key(&key) {
             // A new capture ring means the old buffers are gone.
             if self.imports.len() >= 8 {
@@ -252,7 +266,7 @@ impl Encoder {
                 .insert(key, Image::import_dmabuf(&self.gpu, plane)?);
         }
         let src = self.imports.remove(&key).expect("inserted above");
-        let result = self.encode_image(&src, transform, force_keyframe);
+        let result = self.encode_image(&src, transform, force_keyframe, dirty_rects);
         self.imports.insert(key, src);
         result
     }
@@ -269,7 +283,7 @@ impl Encoder {
                 src.copy_rgba_from_buffer(cmd, &staging);
                 Ok(())
             })?;
-        self.encode_image(&src, 0, force_keyframe)
+        self.encode_image(&src, 0, force_keyframe, &[])
     }
 
     fn encode_image(
@@ -277,6 +291,7 @@ impl Encoder {
         src: &Image,
         transform: u32,
         force_keyframe: bool,
+        dirty_rects: &[DirtyRect],
     ) -> Result<EncodedFrame> {
         let (w, h) = (self.settings.width, self.settings.height);
         let (split, main, aux) = (&self.split, &self.main, self.aux.as_ref());
@@ -301,10 +316,12 @@ impl Encoder {
                 Ok(())
             })?;
         // Submit both encodes, then wait: the main stream's readback overlaps
-        // the aux encode on the GPU.
-        let main_pending = self.main.submit(force_keyframe)?;
+        // the aux encode on the GPU. Aux packs odd-row U in its top half and
+        // V in its bottom half, so desktop damage rects do not match aux
+        // coordinates and are sent only to the main stream.
+        let main_pending = self.main.submit(force_keyframe, dirty_rects)?;
         let aux_pending = match &mut self.aux {
-            Some(a) => Some(a.submit(force_keyframe)?),
+            Some(a) => Some(a.submit(force_keyframe, &[])?),
             None => None,
         };
         let main = self.main.finish(main_pending)?;
@@ -843,6 +860,7 @@ mod tests {
             bitrate: 4_000_000,
             framerate: 60,
             vbv_ms: EncoderSettings::DEFAULT_VBV_MS,
+            quality_factor: 0,
         };
         match Encoder::new(gpu, settings, dual) {
             Ok(e) => Some(e),

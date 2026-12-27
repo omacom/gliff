@@ -678,6 +678,7 @@ mod tests {
             bitrate: 1_000_000,
             framerate: 60,
             vbv_ms: EncoderSettings::DEFAULT_VBV_MS,
+            quality_factor: 0,
         }
     }
 

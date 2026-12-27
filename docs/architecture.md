@@ -147,8 +147,8 @@ Every crate with `unsafe` documents the safety requirements at each block.
   them to the driver as packed headers, so one path serves both vendors.
 
 - **Low-delay H.264.** The encoder emits IDR then P frames with one reference
-  and no reordering (POC type 0), High profile, CABAC, CBR at the configured
-  bitrate, with the SPS and PPS in front of every IDR so any keyframe is a
+  and no reordering (POC type 0), High profile, CABAC, rate-controlled to the
+  configured bitrate, with the SPS and PPS in front of every IDR so any keyframe is a
   random-access point. The decoder parses only what the hardware does not
   (SPS, PPS, the slice header) and manages a two-slot DPB with
   sliding-window marking.

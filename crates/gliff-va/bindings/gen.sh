@@ -16,6 +16,7 @@ FUNCS="$FUNCS|vaSetErrorCallback|vaSetInfoCallback"
 TYPES='VADRMPRIMESurfaceDescriptor|VASurfaceAttrib|VASurfaceAttribExternalBuffers'
 TYPES="$TYPES|VAEncSequenceParameterBufferH264|VAEncPictureParameterBufferH264|VAEncSliceParameterBufferH264"
 TYPES="$TYPES|VAEncMiscParameterBuffer|VAEncMiscParameterRateControl|VAEncMiscParameterFrameRate|VAEncMiscParameterHRD"
+TYPES="$TYPES|VAEncMiscParameterBufferQualityLevel|VAEncMiscParameterBufferDirtyRect|VARectangle"
 TYPES="$TYPES|VAEncPackedHeaderParameterBuffer|VACodedBufferSegment"
 TYPES="$TYPES|VAPictureParameterBufferH264|VAIQMatrixBufferH264|VASliceParameterBufferH264|VAPictureH264"
 TYPES="$TYPES|VAImage|VAImageFormat|VAConfigAttrib|VAProfile|VAEntrypoint|VABufferType|VAStatus|VADisplay"

@@ -1,24 +1,48 @@
 //! Encoder settings shared by every codec backend.
 
+/// Region of a frame that changed since the previous encoded picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct EncoderSettings {
     pub width: u32,
     pub height: u32,
-    /// Target bitrate in bits per second (CBR).
+    /// Target or maximum bitrate in bits per second.
     pub bitrate: u32,
     pub framerate: u32,
     /// Rate control buffer: how far one frame may overshoot the average.
     /// Small on a slow link so a keyframe cannot stall it.
     pub vbv_ms: u32,
+    /// Quality target for QVBR (lower is sharper, typical desktop range 16..24).
+    /// Zero uses the default or `GLIFF_QUALITY`.
+    pub quality_factor: u32,
 }
 
 impl EncoderSettings {
     pub const DEFAULT_VBV_MS: u32 = 500;
+    pub const DEFAULT_QUALITY_FACTOR: u32 = 19;
 
     /// A rough default bitrate for a desktop stream at this size and rate.
     pub fn default_bitrate(width: u32, height: u32, framerate: u32) -> u32 {
         // ~0.1 bits per pixel per frame keeps text crisp on a LAN.
         ((width as u64 * height as u64 * framerate as u64) / 10).min(80_000_000) as u32
+    }
+
+    pub fn effective_quality_factor(&self) -> u32 {
+        if self.quality_factor > 0 {
+            return self.quality_factor.clamp(10, 42);
+        }
+        std::env::var("GLIFF_QUALITY")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(Self::DEFAULT_QUALITY_FACTOR)
+            .clamp(10, 42)
     }
 
     pub fn coded_width(&self) -> u32 {
