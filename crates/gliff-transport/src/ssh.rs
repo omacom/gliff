@@ -59,7 +59,7 @@ fn ssh_command(target: &SshTarget) -> Command {
         .arg("-o")
         .arg("Compression=no")
         .arg("-o")
-        .arg("IPQoS=lowdelay")
+        .arg("IPQoS=ef")
         .args(&target.ssh_args);
     // No terminal to answer the host-key prompt: trust a host on first
     // connect, as typing "yes" would. A changed key still fails. Only when
