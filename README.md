@@ -27,10 +27,9 @@ both ends, and falls back to the CPU on machines where it cannot.
 
 - Hyprland on both machines, with a session running on the remote one.
 - ssh access from your machine to the remote one.
-- For GPU video: an AMD or Intel GPU with its Vulkan and VA-API drivers
-  (on Arch, `vulkan-radeon` and `mesa` for AMD, or `vulkan-intel` and
-  `intel-media-driver` for Intel). Without them, and on NVIDIA, gliff uses
-  the CPU and needs nothing extra.
+- For GPU video on AMD and Intel, install the Vulkan and VA-API drivers (on Arch, `vulkan-radeon` and `mesa` for AMD, or `vulkan-intel` and `intel-media-driver` for Intel).
+- On NVIDIA, GPU encoding on the server needs Vulkan Video H.264 support and a VA-API driver that can initialise. The client can use NVDEC through VA-API on some configurations. See the [NVIDIA hardware notes](docs/hardware-quirks.md#nvidia-proprietary-driver-vulkan-video) for test results and known decode issues.
+- The server and client can fall back to CPU video independently if GPU setup fails.
 
 ## Install
 
