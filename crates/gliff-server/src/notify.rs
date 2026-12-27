@@ -85,7 +85,7 @@ fn run(reports: Receiver<(u32, Progress)>, cancels: UnboundedSender<u32>) -> dbu
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             };
-            let Some(replaces) = notes.lock().unwrap().slot_for(job, &p) else {
+            let Some(slot) = notes.lock().unwrap().slot_for(job, &p) else {
                 continue;
             };
             let note = render(&p);
@@ -99,7 +99,7 @@ fn run(reports: Receiver<(u32, Progress)>, cancels: UnboundedSender<u32>) -> dbu
                 "Notify",
                 (
                     APP,
-                    replaces,
+                    slot.replaces,
                     ICON,
                     note.summary.as_str(),
                     note.body.as_str(),
@@ -109,7 +109,16 @@ fn run(reports: Receiver<(u32, Progress)>, cancels: UnboundedSender<u32>) -> dbu
                 ),
             );
             match sent {
-                Ok((id,)) => notes.lock().unwrap().shown(job, id, p.is_final()),
+                Ok((id,)) => {
+                    notes.lock().unwrap().shown(job, id, &p);
+                    if let Some(stale) = slot.close {
+                        let closed: dbus::Result<()> =
+                            proxy.method_call(BUS, "CloseNotification", (stale,));
+                        if let Err(e) = closed {
+                            tracing::debug!(error = %e, "closing clipboard notification failed");
+                        }
+                    }
+                }
                 Err(e) => tracing::debug!(error = %e, "clipboard notification failed"),
             }
         }
@@ -118,31 +127,56 @@ fn run(reports: Receiver<(u32, Progress)>, cancels: UnboundedSender<u32>) -> dbu
 }
 
 /// Which notification shows which job. A notification the user closed stays
-/// closed: its job is not shown again unless it fails.
+/// closed: its job is not shown again unless it fails. Failures of every job
+/// share one notification, so a burst of them cannot flood the desktop.
 #[derive(Default)]
 struct Notes {
     by_job: HashMap<u32, u32>,
     by_note: HashMap<u32, u32>,
     silenced: Vec<u32>,
+    /// The notification that shows the latest failure, while it is open.
+    failure_note: Option<u32>,
+}
+
+/// Where to post a report.
+#[derive(Debug, PartialEq)]
+struct Slot {
+    /// The notification id to replace; 0 posts a new one.
+    replaces: u32,
+    /// The job's own notification, which the shared one replaces, to close.
+    close: Option<u32>,
 }
 
 impl Notes {
-    /// The notification id to replace for this report, or `None` to skip it.
-    fn slot_for(&mut self, job: u32, p: &Progress) -> Option<u32> {
+    /// Where to post this report, or `None` to skip it.
+    fn slot_for(&mut self, job: u32, p: &Progress) -> Option<Slot> {
+        let failed = matches!(p.state, State::Failed(_));
         if self.silenced.contains(&job) {
-            if matches!(p.state, State::Failed(_)) {
-                self.silenced.retain(|&j| j != job);
-                return Some(0);
+            if !failed {
+                return None;
             }
-            return None;
+            self.silenced.retain(|&j| j != job);
         }
-        Some(self.by_job.get(&job).copied().unwrap_or(0))
+        let own = self.by_job.get(&job).copied();
+        if let Some(shared) = self.failure_note.filter(|_| failed) {
+            return Some(Slot {
+                replaces: shared,
+                close: own.filter(|&n| n != shared),
+            });
+        }
+        Some(Slot {
+            replaces: own.unwrap_or(0),
+            close: None,
+        })
     }
 
-    fn shown(&mut self, job: u32, note: u32, done: bool) {
-        if done {
+    fn shown(&mut self, job: u32, note: u32, p: &Progress) {
+        if p.is_final() {
             if let Some(old) = self.by_job.remove(&job) {
                 self.by_note.remove(&old);
+            }
+            if matches!(p.state, State::Failed(_)) {
+                self.failure_note = Some(note);
             }
         } else {
             self.by_job.insert(job, note);
@@ -155,6 +189,9 @@ impl Notes {
     }
 
     fn dismissed(&mut self, note: u32) {
+        if self.failure_note == Some(note) {
+            self.failure_note = None;
+        }
         if let Some(job) = self.by_note.remove(&note) {
             self.by_job.remove(&job);
             self.silenced.push(job);
@@ -201,7 +238,7 @@ fn render(p: &Progress) -> Note {
             timeout: -1,
         },
         State::Failed(e) => {
-            hints.push(("urgency", Box::new(2u8)));
+            hints.push(("urgency", Box::new(1u8)));
             Note {
                 summary: format!("Paste of {} failed", p.label),
                 body: e.clone(),
@@ -227,6 +264,19 @@ mod tests {
         }
     }
 
+    fn failed() -> Progress {
+        let mut p = running(None);
+        p.state = State::Failed("gone".into());
+        p
+    }
+
+    fn slot(replaces: u32) -> Slot {
+        Slot {
+            replaces,
+            close: None,
+        }
+    }
+
     fn hint_i32(n: &Note, key: &str) -> Option<i32> {
         n.hints
             .iter()
@@ -249,14 +299,48 @@ mod tests {
     #[test]
     fn a_dismissed_job_is_only_shown_again_when_it_fails() {
         let mut notes = Notes::default();
-        assert_eq!(notes.slot_for(7, &running(None)), Some(0));
-        notes.shown(7, 42, false);
-        assert_eq!(notes.slot_for(7, &running(None)), Some(42));
+        assert_eq!(notes.slot_for(7, &running(None)), Some(slot(0)));
+        notes.shown(7, 42, &running(None));
+        assert_eq!(notes.slot_for(7, &running(None)), Some(slot(42)));
         assert_eq!(notes.job_of(42), Some(7));
         notes.dismissed(42);
         assert_eq!(notes.slot_for(7, &running(None)), None);
-        let mut failed = running(None);
-        failed.state = State::Failed("gone".into());
-        assert_eq!(notes.slot_for(7, &failed), Some(0));
+        assert_eq!(notes.slot_for(7, &failed()), Some(slot(0)));
+    }
+
+    #[test]
+    fn failures_of_different_jobs_share_one_notification() {
+        let mut notes = Notes::default();
+        assert_eq!(notes.slot_for(1, &failed()), Some(slot(0)));
+        notes.shown(1, 10, &failed());
+        assert_eq!(notes.slot_for(2, &failed()), Some(slot(10)));
+        notes.shown(2, 10, &failed());
+        // Once it is closed, the next failure posts a new one.
+        notes.dismissed(10);
+        assert_eq!(notes.slot_for(3, &failed()), Some(slot(0)));
+    }
+
+    #[test]
+    fn a_failure_closes_the_running_notification_of_its_job() {
+        let mut notes = Notes::default();
+        notes.shown(1, 10, &failed());
+        notes.shown(2, 20, &running(None));
+        assert_eq!(
+            notes.slot_for(2, &failed()),
+            Some(Slot {
+                replaces: 10,
+                close: Some(20)
+            })
+        );
+        notes.shown(2, 10, &failed());
+        // The closed running notification must not silence anything.
+        notes.dismissed(20);
+        assert!(notes.silenced.is_empty());
+    }
+
+    #[test]
+    fn a_failed_paste_is_not_critical() {
+        let n = render(&failed());
+        assert_eq!(hint_i32(&n, "urgency"), Some(1));
     }
 }
