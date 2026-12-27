@@ -515,6 +515,9 @@ pub struct RateController {
     target: u32,
     /// Set by `--bitrate`: an upper cap the target never exceeds.
     fixed_cap: Option<u32>,
+    /// Set by `--fixed-bitrate`: the exact bitrate to hold instead of
+    /// adapting. `Some` while pinned.
+    pinned: Option<u32>,
     slow_start: bool,
     started: Option<Instant>,
     startup_idle_since: Option<Instant>,
@@ -551,6 +554,7 @@ impl RateController {
             floor_bpf: 0,
             target: 0,
             fixed_cap,
+            pinned: None,
             slow_start: true,
             started: None,
             startup_idle_since: None,
@@ -591,11 +595,34 @@ impl RateController {
         self.effective_max_raw().max(self.min)
     }
 
+    /// The exact target to hold while pinned: the chosen `--fixed-bitrate`,
+    /// never above an explicit `--bitrate` cap. It is not clamped by the
+    /// adaptive size bounds, or a low pin would be raised and a high pin cut
+    /// below what was asked for.
+    fn pinned_target(&self) -> u32 {
+        let pin = self.pinned.unwrap_or(0);
+        self.fixed_cap.map_or(pin, |cap| pin.min(cap)).max(1)
+    }
+
     /// The stream geometry, stream count or fps ceiling changed: recompute
     /// the bounds and keep the same bits per second where possible.
     pub fn reconfigure(&mut self, pixels: u64, streams: u32, max_fps: u32) {
         self.set_bounds(pixels, streams, max_fps);
-        self.target = self.target.clamp(self.min, self.effective_max());
+        self.target = if self.pinned.is_some() {
+            self.pinned_target()
+        } else {
+            self.target.clamp(self.min, self.effective_max())
+        };
+    }
+
+    /// Hold one bitrate instead of adapting to the link. A noisy link (Wi-Fi
+    /// with a deep queue) makes the estimator see capacity collapse and
+    /// recover every second; the oscillation costs more quality than the
+    /// queueing it avoids. `--fixed-bitrate` picks the rate by hand.
+    pub fn pin(&mut self, bps: u32) {
+        self.pinned = Some(bps);
+        self.slow_start = false;
+        self.target = self.pinned_target();
     }
 
     pub fn target(&self) -> u32 {
@@ -668,6 +695,9 @@ impl RateController {
     /// Feed one ack. Returns the reason when the target changed.
     pub fn on_ack(&mut self, now: Instant, link: &mut LinkEstimator) -> Option<Reason> {
         self.got_ack = true;
+        if self.pinned.is_some() {
+            return None;
+        }
         let started = *self.started.get_or_insert(now);
 
         if self.slow_start {
@@ -1196,6 +1226,45 @@ mod tests {
         let _ = down;
         assert!(ladder.index() >= 3, "did not step back down");
         assert!(ladder.hold_up > HOLD_UP, "hold_up did not double on a flap");
+    }
+
+    #[test]
+    fn a_pinned_bitrate_does_not_adapt() {
+        let mut ctl = RateController::new(1920 * 1080, 2, 60, None);
+        ctl.pin(8_000_000);
+        let mut link = LinkEstimator::new();
+        assert_eq!(ctl.on_ack(Instant::now(), &mut link), None);
+        assert_eq!(ctl.target(), 8_000_000);
+        ctl.reconfigure(1920 * 1080, 2, 30);
+        assert_eq!(ctl.target(), 8_000_000);
+    }
+
+    #[test]
+    fn a_pinned_bitrate_never_exceeds_the_bitrate_cap() {
+        // --bitrate is an upper cap the pin must not throw away.
+        let mut ctl = RateController::new(1920 * 1080, 2, 60, Some(2_000_000));
+        ctl.pin(20_000_000);
+        assert_eq!(ctl.target(), 2_000_000);
+    }
+
+    #[test]
+    fn a_pinned_bitrate_is_exact_and_survives_resize() {
+        // The pin is the requested rate, not the adaptive size bound: at
+        // 1080p dual the size-based max is ~24.9 Mbit/s, so 45 Mbit/s must
+        // survive both construction and a later resize.
+        let mut ctl = RateController::new(1920 * 1080, 2, 60, None);
+        ctl.pin(45_000_000);
+        assert_eq!(ctl.target(), 45_000_000);
+        ctl.reconfigure(2560 * 1440, 2, 30);
+        assert_eq!(ctl.target(), 45_000_000);
+    }
+
+    #[test]
+    fn a_low_pinned_bitrate_is_not_raised_to_the_floor() {
+        // A pin below the size-based floor stays where it was asked to.
+        let mut ctl = RateController::new(1920 * 1080, 2, 60, None);
+        ctl.pin(50_000);
+        assert_eq!(ctl.target(), 50_000);
     }
 
     #[test]
