@@ -149,6 +149,10 @@ echo "== 5b. sensitive clipboard selections are withheld =="
 cargo test --locked -p gliff clipboard_ui::tests::password_manager_selection_cannot_be_offered_or_read -- --ignored >/tmp/gliff-e2e-sensitive.log 2>&1 || fail "sensitive clipboard selection"
 echo "   sensitive clipboard selection PASS"
 
+echo "== 5c. another gliff window's clipboard proxy is not a local copy =="
+cargo test --locked -p gliff clipboard_ui::tests::a_proxy_held_by_another_gliff_window_is_not_a_local_copy -- --ignored >/tmp/gliff-e2e-two-windows.log 2>&1 || fail "another window's clipboard proxy"
+echo "   another window's clipboard proxy PASS"
+
 echo "== 6. text clipboard both directions =="
 command -v wl-copy >/dev/null && command -v wl-paste >/dev/null || fail "wl-clipboard not installed"
 # The probe offers its item after a few frames and requests the compositor's

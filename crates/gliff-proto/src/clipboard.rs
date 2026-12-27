@@ -51,6 +51,16 @@ pub const URI_LIST_MIME: &str = "text/uri-list";
 pub const GNOME_FILES_MIME: &str = "x-special/gnome-copied-files";
 pub const FILE_MIMES: &[&str] = &[URI_LIST_MIME, GNOME_FILES_MIME];
 
+/// The gliff client marks its proxy for a server's offer with this type,
+/// which carries no data. A second gliff window on the same desktop is
+/// another process, and sees the proxy as any other application's
+/// selection: the marker is how it tells that from a local copy. It means
+/// something only on the desktop the proxy is on, so it is never sent to a
+/// peer. It is not the marker gliff-server puts on its sources
+/// (`hypr_input::clipboard::OWN_SOURCE_MIME`), so a machine that is both
+/// viewed and viewing still passes copies along in both directions.
+pub const PROXY_MIME: &str = "application/x-gliff-remote-offer";
+
 /// X11 selection atoms that name no data; some apps still advertise them.
 const NON_DATA_TARGETS: &[&str] = &[
     "TARGETS",
@@ -126,6 +136,7 @@ pub fn forwardable_mimes(offered: &[String]) -> Vec<String> {
     for m in offered {
         let m = m.trim();
         if m.is_empty()
+            || m == PROXY_MIME
             || NON_DATA_TARGETS.contains(&m)
             || FILE_MIMES.contains(&m)
             || m.contains(char::is_whitespace)
@@ -180,7 +191,7 @@ pub fn resolve_mime<'a>(requested: &str, offered: &'a [String]) -> Option<&'a st
 pub fn local_mimes_for_offer(mime_types: &[String], has_files: bool) -> Vec<String> {
     let mut out: Vec<String> = mime_types
         .iter()
-        .filter(|m| !is_file_mime(m))
+        .filter(|m| !is_file_mime(m) && *m != PROXY_MIME)
         .cloned()
         .collect();
     if has_files {
@@ -463,6 +474,25 @@ mod tests {
         expected.extend(strs(&["image/png", "text/html"]));
         assert_eq!(got, expected);
         assert!(forwardable_mimes(&strs(&["TIMESTAMP", "text/uri-list"])).is_empty());
+    }
+
+    #[test]
+    fn the_proxy_marker_stays_on_its_own_desktop() {
+        // A server whose host selection is a gliff client's proxy offers the
+        // item on, without the marker.
+        let proxy = strs(&["text/plain", "image/png", PROXY_MIME]);
+        assert!(!forwardable_mimes(&proxy).iter().any(|m| m == PROXY_MIME));
+        assert!(forwardable_mimes(&proxy).iter().any(|m| m == "image/png"));
+        // A proxy for files alone leaves nothing but its files to offer.
+        let files = strs(&[URI_LIST_MIME, GNOME_FILES_MIME, PROXY_MIME]);
+        assert!(forwardable_mimes(&files).is_empty());
+        // An offer of the marker alone, from a server that still sends it,
+        // is an empty offer and not a selection to set.
+        assert!(local_mimes_for_offer(&strs(&[PROXY_MIME]), false).is_empty());
+        assert_eq!(
+            local_mimes_for_offer(&strs(&["text/plain", PROXY_MIME]), false),
+            ["text/plain"]
+        );
     }
 
     #[test]
