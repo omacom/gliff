@@ -255,6 +255,12 @@ images arrive.
   Hyprland's queue while `output remove` arrives on the hyprctl socket, and
   Hyprland can handle the remove first. The capture thread therefore ends
   with a roundtrip, which blocks until Hyprland has processed the destroys.
+  A physical monitor that is unplugged, or switched to another input, takes
+  the same path, and there gliff cannot order the teardown. The server
+  follows Hyprland's event socket and drops the capture the moment a
+  `monitorremoved` names the mirrored monitor, ending the session with
+  `ERROR_SCREEN_GONE`. Hyprland reports the removal after the fact, so this
+  narrows the window rather than closing it.
 
 ## Hyprland with the Lua config (Omarchy)
 

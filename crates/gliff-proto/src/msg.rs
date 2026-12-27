@@ -63,6 +63,10 @@ pub const ERROR_SETUP: u16 = 256;
 /// it on its own. Clients that predate this code treat it like any non-fatal
 /// error and reconnect.
 pub const ERROR_ENDED_BY_HOST: u16 = 257;
+/// The monitor the session mirrored went away (unplugged, switched to
+/// another input, or turned off). Not fatal: a client may reconnect, and the
+/// server then picks a screen that is still there.
+pub const ERROR_SCREEN_GONE: u16 = 258;
 
 pub fn is_incompatible(code: u16) -> bool {
     (1..256).contains(&code)

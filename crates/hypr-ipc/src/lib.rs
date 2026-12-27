@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -153,6 +153,17 @@ impl Instance {
         self.request_json("monitors all")
     }
 
+    /// Removed connectors from Hyprland's event socket. Reading blocks.
+    pub fn monitor_removals(&self) -> Result<impl Iterator<Item = String>> {
+        let stream = UnixStream::connect(self.dir.join(".socket2.sock"))?;
+        Ok(BufReader::new(stream)
+            .split(b'\n')
+            .map_while(std::result::Result::ok)
+            .filter_map(|line| {
+                removed_monitor(std::str::from_utf8(&line).ok()?).map(str::to_owned)
+            }))
+    }
+
     /// Run a dispatcher. A legacy (hyprlang) config takes `dispatch <name>
     /// <args>`; a Lua config reads `dispatch` as `hl.dispatch(...)`, rejects
     /// that form, and takes the `hl.dsp` call in `lua` instead.
@@ -223,6 +234,16 @@ impl Instance {
             }
             other => other,
         }
+    }
+}
+
+fn removed_monitor(line: &str) -> Option<&str> {
+    let (name, data) = line.split_once(">>")?;
+    match name {
+        "monitorremoved" => Some(data),
+        // monitorremovedv2>>ID,CONNECTOR,DESCRIPTION
+        "monitorremovedv2" => data.split(',').nth(1),
+        _ => None,
     }
 }
 
@@ -306,6 +327,35 @@ impl OptionValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_removals_name_their_connector() {
+        assert_eq!(removed_monitor("monitorremoved>>DP-1"), Some("DP-1"));
+        let v2 = "monitorremovedv2>>3,HDMI-A-1,Dell Inc. U2720Q ABC";
+        assert_eq!(removed_monitor(v2), Some("HDMI-A-1"));
+        let added = "monitoraddedv2>>3,HDMI-A-1,Dell Inc. U2720Q ABC";
+        assert_eq!(removed_monitor(added), None);
+        assert_eq!(removed_monitor("not an event"), None);
+    }
+
+    #[test]
+    fn a_non_utf8_event_does_not_end_the_monitor_watch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let instance = Instance {
+            signature: "test".into(),
+            dir: tmp.path().into(),
+        };
+        let listener =
+            std::os::unix::net::UnixListener::bind(tmp.path().join(".socket2.sock")).unwrap();
+        let mut removals = instance.monitor_removals().unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .write_all(b"windowtitle>>\xff\nmonitorremoved>>DP-1\n")
+            .unwrap();
+        drop(socket);
+        assert_eq!(removals.next().as_deref(), Some("DP-1"));
+        assert_eq!(removals.next(), None);
+    }
 
     #[test]
     fn discovers_newest_live_instance() {
