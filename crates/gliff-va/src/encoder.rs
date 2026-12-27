@@ -295,20 +295,9 @@ impl H264Encoder {
                 "encode failed with coded buffer status {status:#x}"
             )));
         }
-        let mut data =
-            Vec::with_capacity(slice.len() + self.sps_nal.len() + self.pps_nal.len() + 4);
-        let has_sps = nal_units(&slice).iter().any(|n| n.nal_type == NAL_SPS);
-        if pending.idr && !has_sps {
-            data.extend_from_slice(&self.sps_nal);
-            data.extend_from_slice(&self.pps_nal);
-        }
-        if !has_start_code(&slice[..slice.len().min(5)]) {
-            data.extend_from_slice(&[0, 0, 0, 1]);
-        }
-        data.extend_from_slice(&slice);
         Ok(EncodedPacket {
             keyframe: pending.idr,
-            data,
+            data: frame_access_unit(slice, pending.idr, &self.sps_nal, &self.pps_nal),
         })
     }
 
@@ -482,6 +471,26 @@ fn invalid_picture() -> va::VAPictureH264 {
     }
 }
 
+fn frame_access_unit(slice: Vec<u8>, idr: bool, sps: &[u8], pps: &[u8]) -> Vec<u8> {
+    let needs_start_code = !has_start_code(&slice[..slice.len().min(5)]);
+    let needs_sets = idr && !nal_units(&slice).iter().any(|n| n.nal_type == NAL_SPS);
+    // read_coded already owns these bytes. Most frames have their start code
+    // and only an IDR may need parameter sets added.
+    if !needs_start_code && !needs_sets {
+        return slice;
+    }
+    let mut data = Vec::with_capacity(slice.len() + sps.len() + pps.len() + 4);
+    if needs_sets {
+        data.extend_from_slice(sps);
+        data.extend_from_slice(pps);
+    }
+    if needs_start_code {
+        data.extend_from_slice(&[0, 0, 0, 1]);
+    }
+    data.extend_from_slice(&slice);
+    data
+}
+
 /// The packed header parameter and data buffers for `nal` (start code
 /// included, unescaped). `bits` overrides the bit length for a slice header
 /// that stops before the trailing bits.
@@ -557,6 +566,40 @@ fn use_i965_vbr(vendor: &str, supported: u32) -> bool {
 #[cfg(test)]
 mod driver_tests {
     use super::*;
+
+    #[test]
+    fn framed_access_units_keep_the_driver_buffer() {
+        for (idr, bytes) in [
+            (false, &[0, 0, 1, 0x41, 9][..]),
+            (true, &[0, 0, 0, 1, 0x67, 5, 0, 0, 1, 0x65, 9][..]),
+        ] {
+            let slice = bytes.to_vec();
+            let ptr = slice.as_ptr();
+            let data = frame_access_unit(slice, idr, &[], &[]);
+            assert_eq!(data.as_ptr(), ptr);
+            assert_eq!(data, bytes);
+        }
+    }
+
+    #[test]
+    fn adds_only_the_missing_prefixes() {
+        let sps = &[0, 0, 1, 0x67];
+        let pps = &[0, 0, 1, 0x68];
+        let raw = &[0x65, 9][..];
+        let framed = &[0, 0, 1, 0x65, 9][..];
+        assert_eq!(
+            frame_access_unit(vec![0x41, 9], false, sps, pps),
+            [0, 0, 0, 1, 0x41, 9]
+        );
+        assert_eq!(
+            frame_access_unit(raw.to_vec(), true, sps, pps),
+            [sps, pps, &[0, 0, 0, 1], raw].concat()
+        );
+        assert_eq!(
+            frame_access_unit(framed.to_vec(), true, sps, pps),
+            [sps, pps, framed].concat()
+        );
+    }
 
     #[test]
     fn vbr_is_limited_to_the_verified_driver_and_generation() {
