@@ -372,7 +372,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .valign(gtk::Align::Center)
         .wrap(true)
         .justify(gtk::Justification::Center)
-        .can_target(false)
+        .selectable(true)
         .css_classes(["status-message"])
         .build();
     let hint = gtk::Label::builder()
@@ -1608,6 +1608,15 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
         }
         while let Ok(status) = rx.try_recv() {
             match status {
+                Status::SshCheck(url) => {
+                    if !s.connected.get() {
+                        set_status(
+                            &ui,
+                            &s,
+                            &format!("Complete the Tailscale SSH check in your browser\n{url}"),
+                        );
+                    }
+                }
                 // Pointer-mapping geometry (stream_size/view/scale) is not
                 // read from the config: it follows each decoded frame, so a
                 // new config never remaps clicks against the old picture.

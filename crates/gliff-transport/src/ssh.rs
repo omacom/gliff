@@ -1,6 +1,6 @@
 //! Spawn `gliff-server --stdio` over ssh and expose its stdio as a stream.
 
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 /// How to reach the server host over ssh.
 #[derive(Debug, Clone)]
@@ -26,30 +26,32 @@ impl SshTarget {
     }
 }
 
-/// The spawned ssh process and its piped stdio, joined into one duplex stream.
+/// The spawned ssh process, its protocol streams and its diagnostics.
 pub struct SshStream {
     pub child: Child,
     pub stdin: ChildStdin,
     pub stdout: ChildStdout,
+    pub stderr: ChildStderr,
 }
 
 /// Spawn ssh. Compression is off (video is already compressed), the socket
 /// asks for low-latency queuing, and unknown host keys are accepted unless
-/// ssh config says otherwise. stderr is inherited so server logs reach the
-/// client's terminal.
+/// ssh config says otherwise. The caller must drain stderr alongside stdout.
 pub fn spawn_ssh(target: &SshTarget) -> std::io::Result<SshStream> {
     let mut cmd = ssh_command(target);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::inherit());
+    cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn()?;
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
     Ok(SshStream {
         child,
         stdin,
         stdout,
+        stderr,
     })
 }
 
