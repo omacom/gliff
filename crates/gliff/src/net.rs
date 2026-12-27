@@ -113,6 +113,9 @@ pub enum Status {
     /// The two ends speak different protocol versions, so retrying cannot
     /// help.
     Incompatible(String),
+    /// ssh worked but the remote has no `gliff-server`, so retrying cannot
+    /// help until gliff is installed there.
+    ServerMissing,
     /// The host ended the session on purpose, so it is not reconnected.
     EndedByHost(String),
     Closed,
@@ -121,6 +124,14 @@ pub enum Status {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct Incompatible(String);
+
+/// The remote shell could not find the server binary.
+#[derive(Debug, thiserror::Error)]
+#[error("gliff-server is not installed on the remote machine")]
+struct ServerMissing;
+
+/// The exit status a POSIX shell gives a command it cannot find.
+const COMMAND_NOT_FOUND: i32 = 127;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -137,6 +148,9 @@ fn server_error(code: u16, message: String) -> anyhow::Error {
 }
 
 fn error_status(e: anyhow::Error) -> Status {
+    if e.is::<ServerMissing>() {
+        return Status::ServerMissing;
+    }
     e.downcast::<Incompatible>()
         .map(|Incompatible(message)| Status::Incompatible(message))
         .or_else(|e| {
@@ -375,8 +389,8 @@ impl Worker {
                     .await
                 }
                 Endpoint::Ssh(ref target) => {
-                    let ssh = spawn_ssh(target)?;
-                    session(
+                    let mut ssh = spawn_ssh(target)?;
+                    let result = session(
                         ssh.stdout,
                         ssh.stdin,
                         self.video,
@@ -385,7 +399,22 @@ impl Worker {
                         self.input,
                         self.keymap,
                     )
-                    .await
+                    .await;
+                    if result.is_err() {
+                        // ssh passes on the remote exit status; it has
+                        // usually exited by the time the stream ended.
+                        let exited = tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            ssh.child.wait(),
+                        )
+                        .await;
+                        if let Ok(Ok(status)) = exited {
+                            if status.code() == Some(COMMAND_NOT_FOUND) {
+                                return Err(ServerMissing.into());
+                            }
+                        }
+                    }
+                    result
                 }
             }
         });
