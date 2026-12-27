@@ -260,7 +260,11 @@ Every crate with `unsafe` documents the safety requirements at each block.
   application can still open what it was just handed, or when the session
   ends. A loop guard on each side (a marker mime type on the server's
   source, a check for our own proxy provider on the client) stops a proxy we
-  set from being offered back, and from being read to serve the peer. A paste is a
+  set from being offered back, and from being read to serve the peer. The
+  client's proxy carries a marker mime type of its own, because a second
+  gliff window on the same desktop is another process and sees that proxy
+  as any other application's selection. No window offers a proxy to its
+  server, whichever window holds it and whichever machine it stands for. A paste is a
   job: one that outlasts a quiet second is reported every 250 ms with bytes
   done, total and rate, until it ends. The client shows a bar with a cancel
   button over the video; the server, which has no window, posts a desktop

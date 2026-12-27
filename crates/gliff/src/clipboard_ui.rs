@@ -21,7 +21,7 @@ use tokio::sync::oneshot;
 
 use gliff_proto::clipboard::{
     forwardable_mimes, is_file_mime, local_mimes_for_offer, offers_files, parse_uri_list,
-    resolve_mime, CHUNK,
+    resolve_mime, CHUNK, PROXY_MIME,
 };
 use gliff_proto::ClipboardFile;
 use gliff_transport::clipboard::files::{list_files, LocalFiles};
@@ -44,15 +44,28 @@ fn sensitive_selection(mimes: &[String]) -> bool {
     mimes.iter().any(|m| m == "x-kde-passwordManagerHint")
 }
 
-fn holds_remote_offer(cb: &gdk::Clipboard) -> bool {
+/// Whether these are the formats of a gliff window's proxy for a server's
+/// offer: each advertises `PROXY_MIME`.
+fn names_a_proxy(formats: &gdk::ContentFormats) -> bool {
+    formats.contain_mime_type(PROXY_MIME)
+}
+
+/// The clipboard holds this process's proxy for a server's offer.
+fn holds_own_proxy(cb: &gdk::Clipboard) -> bool {
     cb.content().is_some_and(|p| p.is::<RemoteProvider>())
+}
+
+/// The clipboard holds a proxy for a server's offer: this process's, or
+/// that of another gliff window.
+fn holds_remote_offer(cb: &gdk::Clipboard) -> bool {
+    holds_own_proxy(cb) || names_a_proxy(&cb.formats())
 }
 
 type Senders = Rc<dyn Fn() -> Vec<UnboundedSender<ToWorker>>>;
 
 /// Report every change of the local clipboard to the workers. Each change
 /// first revokes the previous local offer in every session `running` names.
-/// A change to our own proxy provider stops there, and any other change is
+/// A change to a proxy for a server's offer stops there, and any other change is
 /// then offered to the sessions `shown` names. The returned handle offers
 /// the current selection again, for a session that has just been shown.
 pub fn watch_local(
@@ -121,8 +134,9 @@ impl LocalSelection {
     }
 
     fn offer(&self, cb: &gdk::Clipboard) {
-        // Only our own proxy for the server's offer must not echo back;
-        // a copy from another gliff widget is a real local change.
+        // Only a proxy for a server's offer must not echo back, ours or
+        // another gliff window's; a copy from a gliff widget is a real
+        // local change.
         if let Some(gen) = self.changed(holds_remote_offer(cb)) {
             self.read_formats(cb, gen);
         }
@@ -324,7 +338,8 @@ pub fn set_remote_offer(
     };
     let mimes = local_mimes_for_offer(&mime_types, !files.is_empty());
     if mimes.is_empty() {
-        if holds_remote_offer(&cb) {
+        // Only our own proxy is ours to withdraw.
+        if holds_own_proxy(&cb) {
             let _ = cb.set_content(gdk::ContentProvider::NONE);
         }
         return;
@@ -381,7 +396,11 @@ mod imp {
     impl ContentProviderImpl for RemoteProvider {
         fn formats(&self) -> gdk::ContentFormats {
             let mimes = self.mime_types.borrow();
-            let refs: Vec<&str> = mimes.iter().map(String::as_str).collect();
+            let refs: Vec<&str> = mimes
+                .iter()
+                .map(String::as_str)
+                .chain([PROXY_MIME])
+                .collect();
             gdk::ContentFormats::new(&refs)
         }
 
@@ -391,6 +410,10 @@ mod imp {
             stream: &gio::OutputStream,
             io_priority: glib::Priority,
         ) -> Pin<Box<dyn Future<Output = Result<(), glib::Error>> + 'static>> {
+            // The marker carries no data, and the server never offered it.
+            if mime_type == PROXY_MIME {
+                return Box::pin(async { Ok(()) });
+            }
             let tx = self.tx.borrow().clone();
             let serial = self.serial.get();
             let mime_type = mime_type.to_string();
@@ -710,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an isolated Wayland session; run by scripts/e2e.sh"]
+    #[ignore = "requires an isolated Wayland session and a process of its own; run by scripts/e2e.sh"]
     fn password_manager_selection_cannot_be_offered_or_read() {
         gtk::init().unwrap();
         let context = glib::MainContext::default();
@@ -900,5 +923,180 @@ mod tests {
                 answer.0
             );
         });
+    }
+
+    #[test]
+    fn a_proxy_names_itself_to_other_gliff_windows() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = RemoteProvider::new(tx.downgrade(), 1, vec!["text/plain".into()]);
+        assert!(names_a_proxy(&proxy.formats()));
+        assert!(proxy.formats().contain_mime_type("text/plain"));
+        // A copy made in an application is not a proxy.
+        let local = gdk::ContentFormats::new(&["text/plain", "text/html"]);
+        assert!(!names_a_proxy(&local));
+    }
+
+    #[test]
+    fn the_proxy_marker_is_served_without_asking_the_server() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = RemoteProvider::new(tx.downgrade(), 1, vec!["text/plain".into()]);
+        let written = gio::MemoryOutputStream::new_resizable();
+        let stream = written.clone().upcast::<gio::OutputStream>();
+        // The provider's own future, polled here: through GDK it would run
+        // on the default main context, which other tests iterate.
+        let mut write =
+            proxy
+                .imp()
+                .write_mime_type_future(PROXY_MIME, &stream, glib::Priority::DEFAULT);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let polled = write.as_mut().poll(&mut cx);
+        assert!(
+            !matches!(rx.try_recv(), Ok(ToWorker::Fetch { .. })),
+            "the server was asked for the marker"
+        );
+        assert!(matches!(polled, std::task::Poll::Ready(Ok(()))));
+        assert_eq!(written.data_size(), 0);
+    }
+
+    /// Run the main loop until `done`, or fail with `what` after five seconds.
+    fn pump_until(context: &glib::MainContext, what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Run the main loop for `time`, so anything late would show.
+    fn pump_for(context: &glib::MainContext, time: Duration) {
+        let end = std::time::Instant::now() + time;
+        while std::time::Instant::now() < end {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Set for the helper process of
+    /// `a_proxy_held_by_another_gliff_window_is_not_a_local_copy`.
+    const HOLDER_ENV: &str = "GLIFF_TEST_HOLD_PROXY";
+
+    /// The other gliff window of the test below: a process of its own that
+    /// makes a server's offer its selection, as `gliff` does, and holds it
+    /// until the test kills it. No worker answers the proxy, so a paste from
+    /// it hangs. It opens no window, which would take the focus from the
+    /// test's: the compositor accepts a selection from a client without it.
+    #[test]
+    #[ignore = "helper process of a_proxy_held_by_another_gliff_window_is_not_a_local_copy"]
+    fn hold_a_proxy_for_another_window() {
+        if std::env::var_os(HOLDER_ENV).is_none() {
+            return;
+        }
+        gtk::init().unwrap();
+        let context = glib::MainContext::default();
+        let _owner = context.acquire().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_remote_offer(&tx, 1, vec!["text/plain".into()], Vec::new());
+        pump_for(&context, Duration::from_secs(30));
+    }
+
+    /// Kills the helper process when the test ends, passed or failed.
+    struct Holder(std::process::Child);
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Two gliff windows on one desktop are two processes. The proxy one of
+    /// them holds for its server's offer is not this process's content, and
+    /// offering it to our server as a local copy replaces the host's
+    /// selection with a proxy for its own item, so nothing can be pasted on
+    /// either machine.
+    #[test]
+    #[ignore = "requires an isolated Wayland session and a process of its own; run by scripts/e2e.sh"]
+    fn a_proxy_held_by_another_gliff_window_is_not_a_local_copy() {
+        gtk::init().unwrap();
+        let context = glib::MainContext::default();
+        let _owner = context.acquire().unwrap();
+        let cb = clipboard().unwrap();
+        // The compositor reports another client's selection only to the
+        // window with the keyboard focus, so its seat needs a keyboard.
+        let window = gtk::Window::new();
+        window.present();
+        pump_until(&context, "the test window did not get the focus", || {
+            window.is_active()
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sessions = vec![tx];
+        let running = sessions.clone();
+        let watch = watch_local(move || running.clone(), move || sessions.clone()).unwrap();
+
+        // A copy of our own is offered: the session is running and shown.
+        cb.set_content(Some(&gdk::ContentProvider::for_bytes(
+            "text/plain",
+            &glib::Bytes::from_static(b"local"),
+        )))
+        .unwrap();
+        pump_until(
+            &context,
+            "a local copy was not offered",
+            || matches!(rx.try_recv(), Ok(ToWorker::LocalOffer { mime_types, .. }) if !mime_types.is_empty()),
+        );
+
+        let _holder = Holder(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "clipboard_ui::tests::hold_a_proxy_for_another_window",
+                ])
+                .env(HOLDER_ENV, "1")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        pump_until(&context, "the other window's proxy did not arrive", || {
+            !cb.is_local() && cb.formats().contain_mime_type("text/plain")
+        });
+        pump_for(&context, Duration::from_millis(500));
+        let mut msgs = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            msgs.push(msg);
+        }
+        assert!(
+            msgs.iter().any(|m| matches!(m, ToWorker::RevokeLocal)),
+            "the local copy was not revoked when the other window's proxy replaced it"
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m, ToWorker::LocalOffer { .. })),
+            "the other window's proxy was offered as a local copy"
+        );
+
+        // Nor is it offered when the session is shown again.
+        watch.reoffer();
+        pump_for(&context, Duration::from_millis(300));
+        assert!(
+            !matches!(rx.try_recv(), Ok(ToWorker::LocalOffer { .. })),
+            "the other window's proxy was offered to a session shown again"
+        );
+
+        // A request left over from the local copy must not read it either.
+        let (reply, mut read) = tokio::sync::mpsc::channel(2);
+        read_local("text/plain".into(), reply, || true);
+        let mut result = None;
+        pump_until(
+            &context,
+            "a read of the other window's proxy was not refused",
+            || {
+                result = read.try_recv().ok();
+                result.is_some()
+            },
+        );
+        assert!(result.unwrap().is_err());
     }
 }
