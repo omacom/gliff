@@ -35,6 +35,8 @@ gliff-probe pipeline             # capture one frame and run the whole 4:4:4 pat
 gliff-probe --video cpu roundtrip  # the CPU (OpenH264) tier alone
 ```
 
+The CPU capture pipeline reports PSNR and checks that the frame makes it through capture, encode and decode. On a controlled image, run `gliff-probe --video cpu pipeline --min-psnr 32` to also require a score above 32 dB.
+
 To run under the Khronos validation layer:
 
 ```
