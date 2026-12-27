@@ -340,6 +340,8 @@ pub struct Worker {
     pub status: StdSender<Status>,
     pub input: UnboundedReceiver<ToWorker>,
     pub keymap: Keymap,
+    /// Cancels the connection and session when the client quits.
+    pub stop: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl Worker {
@@ -357,36 +359,44 @@ impl Worker {
         };
         let local = tokio::task::LocalSet::new();
         let status = self.status.clone();
+        let stop = self.stop;
         let result: anyhow::Result<()> = local.block_on(&rt, async move {
-            match self.endpoint {
-                Endpoint::Tcp(ref addr) => {
-                    let stream = tokio::net::TcpStream::connect(addr).await?;
-                    stream.set_nodelay(true)?;
-                    let (rd, wr) = tokio::io::split(stream);
-                    session(
-                        rd,
-                        wr,
-                        self.video,
-                        self.frames,
-                        self.status,
-                        self.input,
-                        self.keymap,
-                    )
-                    .await
+            let run = async move {
+                match self.endpoint {
+                    Endpoint::Tcp(ref addr) => {
+                        let stream = tokio::net::TcpStream::connect(addr).await?;
+                        stream.set_nodelay(true)?;
+                        let (rd, wr) = tokio::io::split(stream);
+                        session(
+                            rd,
+                            wr,
+                            self.video,
+                            self.frames,
+                            self.status,
+                            self.input,
+                            self.keymap,
+                        )
+                        .await
+                    }
+                    Endpoint::Ssh(ref target) => {
+                        let ssh = spawn_ssh(target)?;
+                        session(
+                            ssh.stdout,
+                            ssh.stdin,
+                            self.video,
+                            self.frames,
+                            self.status,
+                            self.input,
+                            self.keymap,
+                        )
+                        .await
+                    }
                 }
-                Endpoint::Ssh(ref target) => {
-                    let ssh = spawn_ssh(target)?;
-                    session(
-                        ssh.stdout,
-                        ssh.stdin,
-                        self.video,
-                        self.frames,
-                        self.status,
-                        self.input,
-                        self.keymap,
-                    )
-                    .await
-                }
+            };
+            tokio::select! {
+                biased;
+                _ = stop => Ok(()),
+                result = run => result,
             }
         });
         if let Err(e) = result {
@@ -1306,6 +1316,44 @@ mod session_tests {
     use tokio::sync::mpsc::UnboundedSender;
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn stop_cancels_a_stalled_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::Tcp(listener.local_addr().unwrap().to_string());
+        let (stop_tx, stop) = tokio::sync::oneshot::channel();
+        let (_input_tx, input) = unbounded_channel();
+        let (_keymap_tx, keymap) = tokio::sync::watch::channel("keymap".to_string());
+        let (frames, _frames_rx) = std::sync::mpsc::sync_channel(2);
+        let (status, statuses) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            Worker {
+                endpoint,
+                video: VideoMode::Cpu,
+                frames,
+                status,
+                input,
+                keymap,
+                stop,
+            }
+            .run();
+        });
+        let peer = tokio::time::timeout(WAIT, async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut peer = Framed::new(stream);
+            let hello = peer.read_msg::<ClientMsg>().await.unwrap();
+            assert!(matches!(hello, ClientMsg::Hello { .. }), "{hello:?}");
+            peer
+        })
+        .await
+        .expect("the client sends Hello");
+
+        // Keep the connection open without answering Hello.
+        stop_tx.send(()).unwrap();
+        assert!(matches!(statuses.recv_timeout(WAIT), Ok(Status::Closed)));
+        worker.join().unwrap();
+        drop(peer);
+    }
 
     /// The server end of a real worker session on the CPU tier, and the
     /// UI's channels to it.

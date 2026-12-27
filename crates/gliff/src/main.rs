@@ -19,6 +19,8 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, sync_channel, Receiver};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
@@ -257,7 +259,11 @@ fn main() -> glib::ExitCode {
     app.connect_activate(move |app| build_ui(app, &cli));
     // GTK owns argv parsing; we already parsed with clap, so pass none.
     let empty: Vec<String> = vec![];
-    app.run_with_args(&empty)
+    let code = app.run_with_args(&empty);
+    // Stop the workers and let them release the GPU before exit unloads
+    // the drivers.
+    join_workers();
+    code
 }
 
 /// The endpoints named on the command line, if any.
@@ -1425,7 +1431,8 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let endpoint = s.endpoint.clone();
     let video = gliff_sw::VideoMode::resolve(ui.cli.video.as_deref());
     let keymap = ui.keymap.clone();
-    std::thread::Builder::new()
+    let (stop_tx, stop) = tokio::sync::oneshot::channel();
+    let worker = std::thread::Builder::new()
         .name("gliff-net".into())
         .spawn(move || {
             Worker {
@@ -1435,13 +1442,55 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
                 status: status_tx,
                 input: input_rx,
                 keymap,
+                stop,
             }
             .run();
         })
         .expect("spawn network thread");
+    track_worker(worker, stop_tx);
 
     poll_frames(ui.clone(), s.clone(), frame_rx, generation);
     poll_status(ui, s, status_rx, generation);
+}
+
+/// Network workers not yet joined, each with the sender that stops it.
+/// A worker decodes on the GPU and must end before exit unloads the
+/// drivers, or it crashes inside them mid-frame.
+static WORKERS: Mutex<Vec<(JoinHandle<()>, StopSender)>> = Mutex::new(Vec::new());
+
+type StopSender = tokio::sync::oneshot::Sender<()>;
+
+const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Keep a worker to join at exit; forget the ones already ended.
+fn track_worker(worker: JoinHandle<()>, stop: StopSender) {
+    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    workers.retain(|(w, _)| !w.is_finished());
+    workers.push((worker, stop));
+}
+
+/// Signal every worker before waiting up to `WORKER_EXIT_TIMEOUT` for them.
+/// A worker blocked in a synchronous call may outlast the deadline.
+fn join_workers() {
+    let workers = std::mem::take(&mut *WORKERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let workers: Vec<JoinHandle<()>> = workers
+        .into_iter()
+        .map(|(w, stop)| {
+            let _ = stop.send(());
+            w
+        })
+        .collect();
+    let deadline = Instant::now() + WORKER_EXIT_TIMEOUT;
+    while workers.iter().any(|w| !w.is_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let running = workers.iter().filter(|w| !w.is_finished()).count();
+    if running > 0 {
+        tracing::warn!(running, "network workers still running at exit");
+    }
+    for w in workers.into_iter().filter(|w| w.is_finished()) {
+        let _ = w.join();
+    }
 }
 
 const MAX_RETRIES: u32 = 5;
