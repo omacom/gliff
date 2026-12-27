@@ -147,6 +147,19 @@ pub struct Rect {
     pub height: i32,
 }
 
+/// The client's initial window size and display scale, so a headless output
+/// can be created at the right mode on the first try instead of starting at
+/// 1080p and waiting for the first `Resize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub struct InitialView {
+    #[n(0)]
+    pub width: u32,
+    #[n(1)]
+    pub height: u32,
+    #[n(2)]
+    pub scale_milli: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ClientCaps {
     #[n(0)]
@@ -163,6 +176,10 @@ pub struct ClientCaps {
     /// The client's [`FEATURES`].
     #[n(4)]
     pub features: Vec<String>,
+    /// The client's window size and scale when connecting, if already known.
+    /// Older clients omit it.
+    #[n(5)]
+    pub initial_view: Option<InitialView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -628,6 +645,11 @@ mod tests {
                     max_height: 2160,
                     chroma: vec![ChromaMode::Dual420, ChromaMode::Single420],
                     features: vec!["x".into()],
+                    initial_view: Some(InitialView {
+                        width: 2400,
+                        height: 1500,
+                        scale_milli: 2000,
+                    }),
                 },
             },
             ClientMsg::Key {
@@ -736,6 +758,7 @@ mod tests {
                         max_height: 2160,
                         chroma: vec![ChromaMode::Dual420, ChromaMode::Single420],
                         features: vec!["f".into()],
+                        initial_view: None,
                     },
                 },
                 "82008301616b858101190f00190870820102816166",
@@ -854,6 +877,8 @@ mod tests {
         #[n(4)]
         features: Vec<String>,
         #[n(5)]
+        initial_view: Option<InitialView>,
+        #[n(6)]
         max_fps: u32,
     }
 
@@ -877,6 +902,7 @@ mod tests {
                 max_height: 2160,
                 chroma: vec![NewerCodec::H264OrDual420, NewerCodec::Future],
                 features: vec!["future".into()],
+                initial_view: None,
                 max_fps: 120,
             },
             layout: "us".into(),
@@ -893,6 +919,7 @@ mod tests {
                     max_height: 2160,
                     chroma: vec![ChromaMode::Dual420],
                     features: vec!["future".into()],
+                    initial_view: None,
                 },
             }
         );
@@ -909,6 +936,7 @@ mod tests {
                 max_height: 1,
                 chroma: vec![ChromaMode::Dual420],
                 features: vec![],
+                initial_view: None,
             },
         };
         let ClientMsg::Hello { keymap, caps, .. } = hello.clone() else {
@@ -1096,6 +1124,74 @@ mod tests {
         assert_eq!(
             minicbor::decode::<Original>(&bytes).unwrap(),
             Original { width: 7 }
+        );
+    }
+
+    #[test]
+    fn client_caps_initial_view_is_backward_and_forward_compatible() {
+        #[derive(Debug, PartialEq, Eq, Encode, Decode)]
+        struct LegacyClientCaps {
+            #[n(0)]
+            codecs: Vec<Codec>,
+            #[n(1)]
+            max_width: u32,
+            #[n(2)]
+            max_height: u32,
+            #[n(3)]
+            chroma: Vec<ChromaMode>,
+            #[n(4)]
+            features: Vec<String>,
+        }
+
+        let legacy = LegacyClientCaps {
+            codecs: vec![Codec::H264],
+            max_width: 3840,
+            max_height: 2160,
+            chroma: vec![ChromaMode::Dual420, ChromaMode::Single420],
+            features: vec!["f".into()],
+        };
+        let without_view = ClientCaps {
+            codecs: vec![Codec::H264],
+            max_width: 3840,
+            max_height: 2160,
+            chroma: vec![ChromaMode::Dual420, ChromaMode::Single420],
+            features: vec!["f".into()],
+            initial_view: None,
+        };
+        let with_view = ClientCaps {
+            initial_view: Some(InitialView {
+                width: 2400,
+                height: 1500,
+                scale_milli: 2000,
+            }),
+            ..without_view.clone()
+        };
+
+        // Round-trips with and without initial_view.
+        let bytes_none = minicbor::to_vec(&without_view).unwrap();
+        assert_eq!(
+            minicbor::decode::<ClientCaps>(&bytes_none).unwrap(),
+            without_view
+        );
+        let bytes_some = minicbor::to_vec(&with_view).unwrap();
+        assert_eq!(
+            minicbor::decode::<ClientCaps>(&bytes_some).unwrap(),
+            with_view
+        );
+
+        // Older 5-field caps encode identically to `initial_view: None` and
+        // decode into the new struct with `initial_view: None`.
+        let legacy_bytes = minicbor::to_vec(&legacy).unwrap();
+        assert_eq!(bytes_none, legacy_bytes);
+        assert_eq!(
+            minicbor::decode::<ClientCaps>(&legacy_bytes).unwrap(),
+            without_view
+        );
+
+        // Newer caps carrying `initial_view` decode cleanly on an older 5-field peer.
+        assert_eq!(
+            minicbor::decode::<LegacyClientCaps>(&bytes_some).unwrap(),
+            legacy
         );
     }
 }

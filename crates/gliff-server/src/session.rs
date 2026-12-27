@@ -264,7 +264,8 @@ where
         encoder_max,
         gpu_encoded: false,
         require_shm: false,
-        client_extent: (caps.max_width, caps.max_height),
+        client_extent: clamped_initial_view(&caps)
+            .map_or((caps.max_width, caps.max_height), |(w, h, _)| (w, h)),
         caps,
         link: LinkEstimator::new(),
         ctl,
@@ -1832,9 +1833,8 @@ fn setup_output_with_locks(
             .context(e),
         None => e,
     })?;
-    let width = caps.max_width.clamp(320, 1920) & !1;
-    let height = caps.max_height.clamp(240, 1080) & !1;
-    if let Err(e) = instance.set_monitor_mode(&output.name, width, height, 60, 1.0) {
+    let (width, height, scale) = initial_headless_mode(caps);
+    if let Err(e) = instance.set_monitor_mode(&output.name, width, height, 60, scale) {
         tracing::warn!(error = %e, "could not set the headless output mode");
     }
     // Hyprland applies the mode asynchronously; stream whatever it settled
@@ -1847,7 +1847,7 @@ fn setup_output_with_locks(
             continue;
         };
         applied = Some((m.width, m.height, m.scale));
-        if m.width == width && m.height == height {
+        if m.width == width && m.height == height && (m.scale - scale).abs() < 0.01 {
             break;
         }
     }
@@ -2049,6 +2049,38 @@ fn headless_target(width: u32, height: u32, scale: f32) -> (u32, u32) {
     hypr_ipc::clean_mode(width, height, scale)
 }
 
+/// The client's initial window extent and scale from `Hello`, clamped to its
+/// declared limits, or `None` when absent or below `resize`'s minimum.
+fn clamped_initial_view(caps: &ClientCaps) -> Option<(u32, u32, f32)> {
+    let v = caps.initial_view?;
+    let width = v.width.min(caps.max_width) & !1;
+    let height = v.height.min(caps.max_height) & !1;
+    if width < 320 || height < 240 {
+        return None;
+    }
+    let scale = if v.scale_milli > 0 {
+        (v.scale_milli as f32 / 1000.0).clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    Some((width, height, scale))
+}
+
+/// The mode to configure on a newly created headless output: the client's
+/// `initial_view` when supplied and usable, else 1080p at scale 1 within the
+/// client's limits.
+fn initial_headless_mode(caps: &ClientCaps) -> (u32, u32, f32) {
+    if let Some((width, height, scale)) = clamped_initial_view(caps) {
+        let (w, h) = headless_target(width, height, scale);
+        return (w, h, scale);
+    }
+    (
+        caps.max_width.clamp(320, 1920) & !1,
+        caps.max_height.clamp(240, 1080) & !1,
+        1.0,
+    )
+}
+
 fn stream_limit(encoder: (u32, u32), caps: &ClientCaps) -> Result<(u32, u32)> {
     let limit = (
         encoder.0.min(caps.max_width),
@@ -2168,6 +2200,7 @@ mod tests {
             codecs: vec![Codec::H264],
             chroma: vec![ChromaMode::Single420],
             features: vec![],
+            initial_view: None,
         };
         let limit = stream_limit((4096, 4096), &caps).unwrap();
         assert_eq!(EncoderSettings::fit_extent(5120, 1440, limit), (3840, 1080));
@@ -2316,6 +2349,21 @@ mod tests {
         headless: bool,
         width: u32,
         height: u32,
+        scale: f32,
+    }
+
+    fn format_mock_monitors(initial: &str, created: Option<&(String, u32, u32, f32)>) -> String {
+        let Some((name, width, height, scale)) = created else {
+            return initial.to_string();
+        };
+        let entry = format!(
+            r#"{{"id": 2, "name": "{name}", "width": {width}, "height": {height}, "scale": {scale}, "focused": true, "disabled": false, "dpmsStatus": true}}"#
+        );
+        if initial == "[]" {
+            format!("[{entry}]")
+        } else {
+            format!("{},{entry}]", initial.trim_end_matches(']'))
+        }
     }
 
     /// Run `setup_output_with_locks` against a mock Hyprland IPC socket and
@@ -2324,6 +2372,23 @@ mod tests {
     fn run_setup_against_mock(
         initial_monitors_json: &str,
         output_cfg: Option<&str>,
+    ) -> (Result<OutputSummary>, Vec<String>) {
+        let caps = ClientCaps {
+            max_width: 1920,
+            max_height: 1080,
+            codecs: vec![Codec::H264],
+            chroma: vec![ChromaMode::Single420],
+            features: vec![],
+            initial_view: None,
+        };
+        run_setup_against_mock_with_caps(initial_monitors_json, output_cfg, caps, 0)
+    }
+
+    fn run_setup_against_mock_with_caps(
+        initial_monitors_json: &str,
+        output_cfg: Option<&str>,
+        caps: ClientCaps,
+        mode_delay_polls: usize,
     ) -> (Result<OutputSummary>, Vec<String>) {
         use std::io::{Read, Write};
         use std::os::unix::net::{UnixListener, UnixStream};
@@ -2343,7 +2408,8 @@ mod tests {
         let initial = initial_monitors_json.to_string();
         let server = std::thread::spawn(move || {
             let mut commands = Vec::new();
-            let mut monitors_json = initial;
+            let mut created: Option<(String, u32, u32, f32)> = None;
+            let mut pending_mode: Option<(usize, String, u32, u32, f32)> = None;
             loop {
                 let (mut conn, _) = listener.accept().unwrap();
                 let mut buf = [0u8; 512];
@@ -2353,22 +2419,37 @@ mod tests {
                 }
                 let cmd = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let reply = if cmd == "j/monitors all" {
-                    monitors_json.clone()
+                    if let Some((left, name, w, h, s)) = pending_mode.take() {
+                        if left == 0 {
+                            if created.as_ref().is_some_and(|c| c.0 == name) {
+                                created = Some((name, w, h, s));
+                            }
+                        } else {
+                            pending_mode = Some((left - 1, name, w, h, s));
+                        }
+                    }
+                    format_mock_monitors(&initial, created.as_ref())
                 } else if let Some(name) = cmd.strip_prefix("output create headless ") {
-                    let entry = format!(
-                        r#"{{"id": 2, "name": "{name}", "width": 1920, "height": 1080, "scale": 1.0, "focused": true, "disabled": false, "dpmsStatus": true}}"#
-                    );
-                    monitors_json = if monitors_json == "[]" {
-                        format!("[{entry}]")
-                    } else {
-                        format!("{},{entry}]", monitors_json.trim_end_matches(']'))
-                    };
+                    created = Some((name.to_owned(), 1920, 1080, 1.0));
                     "ok".into()
-                } else if cmd.starts_with("keyword monitor ") {
+                } else if let Some(rest) = cmd.strip_prefix("keyword monitor ") {
+                    let parts: Vec<&str> = rest.split(',').collect();
+                    if parts.len() == 4 {
+                        if let Some((dims, _hz)) = parts[1].split_once('@') {
+                            if let (Some((w, h)), Ok(scale)) =
+                                (dims.split_once('x'), parts[3].parse::<f32>())
+                            {
+                                if let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                                    pending_mode =
+                                        Some((mode_delay_polls, parts[0].to_owned(), w, h, scale));
+                                }
+                            }
+                        }
+                    }
                     "ok".into()
                 } else if let Some(name) = cmd.strip_prefix("output remove ") {
-                    if monitors_json.contains(name) {
-                        monitors_json = "[]".into();
+                    if created.as_ref().is_some_and(|c| c.0 == name) {
+                        created = None;
                     }
                     "ok".into()
                 } else {
@@ -2389,13 +2470,6 @@ mod tests {
             full_chroma: false,
             capture: CaptureMode::Auto,
         };
-        let caps = ClientCaps {
-            max_width: 1920,
-            max_height: 1080,
-            codecs: vec![Codec::H264],
-            chroma: vec![ChromaMode::Single420],
-            features: vec![],
-        };
         let result =
             setup_output_with_locks(&instance, &cfg, &caps, || Ok(locks_dir.clone())).map(|out| {
                 let summary = OutputSummary {
@@ -2403,6 +2477,7 @@ mod tests {
                     headless: out.is_headless(),
                     width: out.width,
                     height: out.height,
+                    scale: out.scale,
                 };
                 // Drop here so `output remove` reaches the mock socket before shutdown.
                 drop(out);
@@ -2482,5 +2557,187 @@ mod tests {
             assert!(!out.headless);
             assert!(!commands.iter().any(|c| c.starts_with("output create")));
         }
+    }
+
+    #[test]
+    fn initial_headless_mode_honours_initial_view_and_clamps_to_limits() {
+        use gliff_proto::InitialView;
+
+        let caps_with = |max_w, max_h, initial_view| ClientCaps {
+            codecs: vec![Codec::H264],
+            max_width: max_w,
+            max_height: max_h,
+            chroma: vec![ChromaMode::Single420],
+            features: vec![],
+            initial_view,
+        };
+
+        // Absent initial_view falls back to 1080p@1 bounded by client limits.
+        assert_eq!(
+            initial_headless_mode(&caps_with(3840, 2160, None)),
+            (1920, 1080, 1.0)
+        );
+        assert_eq!(
+            initial_headless_mode(&caps_with(1280, 720, None)),
+            (1280, 720, 1.0)
+        );
+
+        // Usable initial_view sets the requested mode and scale directly.
+        assert_eq!(
+            initial_headless_mode(&caps_with(
+                3840,
+                2160,
+                Some(InitialView {
+                    width: 2400,
+                    height: 1500,
+                    scale_milli: 2000,
+                })
+            )),
+            (2400, 1500, 2.0)
+        );
+
+        // Fractional scale rounds down via clean_mode so logical size is whole.
+        assert_eq!(
+            initial_headless_mode(&caps_with(
+                3840,
+                2160,
+                Some(InitialView {
+                    width: 1366,
+                    height: 768,
+                    scale_milli: 1250,
+                })
+            )),
+            (1360, 760, 1.25)
+        );
+
+        // Oversized views are clamped by client caps and by HEADLESS_LIMIT.
+        assert_eq!(
+            initial_headless_mode(&caps_with(
+                2560,
+                1440,
+                Some(InitialView {
+                    width: 3840,
+                    height: 2160,
+                    scale_milli: 2000,
+                })
+            )),
+            (2560, 1440, 2.0)
+        );
+        assert_eq!(
+            initial_headless_mode(&caps_with(
+                16384,
+                16384,
+                Some(InitialView {
+                    width: 16384,
+                    height: 16384,
+                    scale_milli: 1000,
+                })
+            )),
+            (2880, 2880, 1.0)
+        );
+
+        // Too-small views fall back to 1080p@1.
+        for small in [(319, 1080), (1920, 239), (0, 0)] {
+            assert_eq!(
+                initial_headless_mode(&caps_with(
+                    3840,
+                    2160,
+                    Some(InitialView {
+                        width: small.0,
+                        height: small.1,
+                        scale_milli: 2000,
+                    })
+                )),
+                (1920, 1080, 1.0)
+            );
+        }
+
+        // Zero scale defaults to 1.0; out-of-range scales clamp to [0.5, 4.0].
+        assert_eq!(
+            initial_headless_mode(&caps_with(
+                3840,
+                2160,
+                Some(InitialView {
+                    width: 1600,
+                    height: 900,
+                    scale_milli: 0,
+                })
+            )),
+            (1600, 900, 1.0)
+        );
+        assert_eq!(
+            initial_headless_mode(&caps_with(
+                3840,
+                2160,
+                Some(InitialView {
+                    width: 1600,
+                    height: 900,
+                    scale_milli: 100,
+                })
+            )),
+            (1600, 900, 0.5)
+        );
+        assert_eq!(
+            initial_headless_mode(&caps_with(
+                3840,
+                2160,
+                Some(InitialView {
+                    width: 1600,
+                    height: 900,
+                    scale_milli: 9000,
+                })
+            )),
+            (1600, 900, 4.0)
+        );
+    }
+
+    #[test]
+    fn headless_output_starts_at_initial_view_and_waits_for_scale() {
+        use gliff_proto::InitialView;
+
+        let caps = ClientCaps {
+            max_width: 3840,
+            max_height: 2160,
+            codecs: vec![Codec::H264],
+            chroma: vec![ChromaMode::Single420],
+            features: vec![],
+            initial_view: Some(InitialView {
+                width: 2400,
+                height: 1500,
+                scale_milli: 2000,
+            }),
+        };
+        let (result, commands) = run_setup_against_mock_with_caps("[]", None, caps, 0);
+        let out = result.expect("headless setup should succeed");
+        assert!(out.headless);
+        assert_eq!((out.width, out.height), (2400, 1500));
+        assert!((out.scale - 2.0).abs() < 0.01, "scale={}", out.scale);
+        let mode_cmds: Vec<&String> = commands
+            .iter()
+            .filter(|c| c.starts_with("keyword monitor "))
+            .collect();
+        assert_eq!(mode_cmds, ["keyword monitor gliff-1,2400x1500@60,auto,2"]);
+
+        // A scale-only change at 1920x1080 waits for the new scale instead of
+        // stopping on the initial 1920x1080@1 report.
+        let scale_only_caps = ClientCaps {
+            max_width: 3840,
+            max_height: 2160,
+            codecs: vec![Codec::H264],
+            chroma: vec![ChromaMode::Single420],
+            features: vec![],
+            initial_view: Some(InitialView {
+                width: 1920,
+                height: 1080,
+                scale_milli: 2000,
+            }),
+        };
+        let (result, commands) = run_setup_against_mock_with_caps("[]", None, scale_only_caps, 1);
+        let out = result.expect("scale-only headless setup should succeed");
+        assert_eq!((out.width, out.height), (1920, 1080));
+        assert!((out.scale - 2.0).abs() < 0.01, "scale={}", out.scale);
+        assert!(commands
+            .iter()
+            .any(|c| c == "keyword monitor gliff-1,1920x1080@60,auto,2"));
     }
 }

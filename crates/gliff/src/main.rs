@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use clap::Parser;
-use gliff_proto::{Axis, ClientMsg};
+use gliff_proto::{Axis, ClientMsg, InitialView};
 use gliff_transport::SshTarget;
 use gliff_vk::DisplayFrame;
 use gtk::gdk;
@@ -187,6 +187,9 @@ struct Session {
     /// The view from the last StreamConfig (which may not be painted yet);
     /// only the resize gate reads it.
     server_view: Cell<(u32, u32)>,
+    /// The output scale at `server_view` from the last StreamConfig, x1000;
+    /// only the resize gate reads it.
+    server_scale_milli: Cell<u32>,
     /// The server's frame-rate ceiling, for the stats overlay.
     fps_cap: Cell<u32>,
     /// The remote output's scale: pointer coordinates go in physical / scale.
@@ -225,6 +228,7 @@ impl Session {
             stream_size: Cell::new((0, 0)),
             stream_view: Cell::new((0, 0)),
             server_view: Cell::new((0, 0)),
+            server_scale_milli: Cell::new(0),
             fps_cap: Cell::new(0),
             stream_scale: Cell::new(1.0),
             resize_requested: Cell::new((0, 0)),
@@ -1391,6 +1395,7 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
     s.stream_size.set((0, 0));
     s.stream_view.set((0, 0));
     s.server_view.set((0, 0));
+    s.server_scale_milli.set(0);
     s.cursor.borrow_mut().take();
     ui.transfers.clear_connection(s.conn.get());
     set_stats(ui, s, "");
@@ -1403,8 +1408,6 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
 /// Start a worker for the session. Each call is a new generation; pollers
 /// and reconnects from an older one stop themselves.
 fn start_session(ui: Rc<App>, s: Rc<Session>) {
-    let (frame_tx, frame_rx) = sync_channel::<Picture>(2);
-    let (status_tx, status_rx) = channel::<Status>();
     let (input_tx, input_rx) = unbounded_channel::<clipboard::ToWorker>();
     // Replacing the sender closes the old worker's input, which ends it.
     *s.input_tx.borrow_mut() = Some(input_tx);
@@ -1422,6 +1425,58 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
         &connecting_status(s.last_error.borrow().as_deref()),
     );
 
+    if let Some((size, scale, view)) = current_initial_view(&ui) {
+        ui.view_size.set(size);
+        ui.view_scale.set(scale);
+        spawn_worker(ui, s, generation, input_rx, Some(view));
+        return;
+    }
+
+    // On initial launch the window has not been laid out yet; wait briefly for
+    // the first allocation so Hello can carry the real window size and scale.
+    let pending_rx = Rc::new(RefCell::new(Some(input_rx)));
+    {
+        let (ui, s, pending_rx) = (ui.clone(), s.clone(), pending_rx.clone());
+        ui.video.clone().add_tick_callback(move |_, _| {
+            if s.generation.get() != generation || pending_rx.borrow().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            if let Some((size, scale, view)) = current_initial_view(&ui) {
+                if let Some(rx) = pending_rx.borrow_mut().take() {
+                    ui.view_size.set(size);
+                    ui.view_scale.set(scale);
+                    spawn_worker(ui.clone(), s.clone(), generation, rx, Some(view));
+                }
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    glib::timeout_add_local_once(Duration::from_millis(250), move || {
+        if s.generation.get() != generation {
+            return;
+        }
+        let Some(rx) = pending_rx.borrow_mut().take() else {
+            return;
+        };
+        let view = current_initial_view(&ui).map(|(size, scale, view)| {
+            ui.view_size.set(size);
+            ui.view_scale.set(scale);
+            view
+        });
+        spawn_worker(ui, s, generation, rx, view);
+    });
+}
+
+fn spawn_worker(
+    ui: Rc<App>,
+    s: Rc<Session>,
+    generation: u64,
+    input_rx: tokio::sync::mpsc::UnboundedReceiver<clipboard::ToWorker>,
+    initial_view: Option<InitialView>,
+) {
+    let (frame_tx, frame_rx) = sync_channel::<Picture>(2);
+    let (status_tx, status_rx) = channel::<Status>();
     let endpoint = s.endpoint.clone();
     let video = gliff_sw::VideoMode::resolve(ui.cli.video.as_deref());
     let keymap = ui.keymap.clone();
@@ -1435,6 +1490,7 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
                 status: status_tx,
                 input: input_rx,
                 keymap,
+                initial_view,
             }
             .run();
         })
@@ -1615,10 +1671,12 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     video,
                     view_width,
                     view_height,
+                    view_scale_milli,
                     fps_cap,
                     headless,
                 } => {
                     s.server_view.set((view_width, view_height));
+                    s.server_scale_milli.set(view_scale_milli);
                     s.fps_cap.set(fps_cap);
                     s.headless.set(headless);
                     s.resize_requested.set((0, 0));
@@ -1634,11 +1692,12 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     // Visible before the first per-second stats arrive.
                     set_stats(&ui, &s, &video);
                     remember_machine(&ui, &s);
-                    // A fresh server starts at its own default size; a
-                    // reconnect must bring it back to the window. The gate
-                    // compares against the view, so a server-chosen
-                    // reduced-resolution stream never triggers one. A
-                    // background session is resized when it is shown.
+                    // An older server, a mirrored output, or a session started
+                    // before the window was laid out may not match the window
+                    // yet. The gate compares against the view and scale, so a
+                    // server that honoured initial_view or stepped down
+                    // resolution never triggers a Resize. A background session
+                    // is resized when it is shown.
                     if is_active(&ui, &s) {
                         request_resize(&ui);
                         if headless && !ui.cli.show_local_pointer && s.cursor.borrow().is_none() {
@@ -2483,14 +2542,7 @@ fn install_resize_handler(ui: &Rc<App>) {
         let scale = device_scale(&ui);
         ui.frame.set_scale(scale);
         request_zoom(&ui);
-        let (w, h) = (
-            ui.video.width() as f64 * scale,
-            ui.video.height() as f64 * scale,
-        );
-        let size = (
-            w.max(0.0).round() as u32 & !1,
-            h.max(0.0).round() as u32 & !1,
-        );
+        let size = video_view_size(ui.video.width(), ui.video.height(), scale);
         let scale_changed = ui.view_scale.replace(scale) != scale;
         if size != ui.view_size.get() || scale_changed {
             ui.view_size.set(size);
@@ -2529,6 +2581,57 @@ fn request_zoom(ui: &App) {
     }
 }
 
+fn video_view_size(width: i32, height: i32, scale: f64) -> (u32, u32) {
+    (
+        (width as f64 * scale).max(0.0).round() as u32 & !1,
+        (height as f64 * scale).max(0.0).round() as u32 & !1,
+    )
+}
+
+fn initial_view_from(size: (u32, u32), scale: f64) -> Option<InitialView> {
+    if size.0 < 64 || size.1 < 64 {
+        return None;
+    }
+    let scale_milli = if scale.is_finite() && scale > 0.0 {
+        (scale * 1000.0).round() as u32
+    } else {
+        1000
+    };
+    Some(InitialView {
+        width: size.0,
+        height: size.1,
+        scale_milli,
+    })
+}
+
+fn current_initial_view(ui: &App) -> Option<((u32, u32), f64, InitialView)> {
+    let scale = device_scale(ui);
+    let size = match video_view_size(ui.video.width(), ui.video.height(), scale) {
+        (w, h) if w >= 64 && h >= 64 => (w, h),
+        _ => ui.view_size.get(),
+    };
+    let view = initial_view_from(size, scale)?;
+    Some((size, scale, view))
+}
+
+/// Whether `size` at `scale` already matches the server's view (or an
+/// in-flight resize request), or the session is not connected yet, so no
+/// `ClientMsg::Resize` should be sent.
+fn resize_unneeded(s: &Session, size: (u32, u32), scale: f64) -> bool {
+    if !s.connected.get() || size.0 < 64 || size.1 < 64 {
+        return true;
+    }
+    if s.resize_scale.get() == scale
+        && (size == s.server_view.get() || size == s.resize_requested.get())
+    {
+        return true;
+    }
+    size == s.server_view.get()
+        && (!s.headless.get()
+            || (s.server_scale_milli.get() > 0
+                && ((s.server_scale_milli.get() as f64 / 1000.0) - scale).abs() < 0.01))
+}
+
 /// Send a Resize if the server's view does not already match the window.
 /// The gate compares the server's VIEW, not the stream: a stream the server
 /// chose to send at reduced resolution is not a size mismatch, and asking
@@ -2539,11 +2642,7 @@ fn request_resize(ui: &App) {
     };
     let size = ui.view_size.get();
     let scale = device_scale(ui);
-    if size.0 < 64
-        || size.1 < 64
-        || (s.resize_scale.get() == scale
-            && (size == s.server_view.get() || size == s.resize_requested.get()))
-    {
+    if resize_unneeded(&s, size, scale) {
         return;
     }
     s.resize_requested.set(size);
@@ -2876,6 +2975,80 @@ mod tests {
         s.reset_resize();
         assert_ne!(s.resize_scale.get(), 1.25);
         assert_eq!(s.resize_requested.get(), (0, 0));
+    }
+
+    #[test]
+    fn initial_view_requires_usable_window_dimensions() {
+        assert_eq!(initial_view_from((0, 0), 2.0), None);
+        assert_eq!(initial_view_from((63, 720), 1.0), None);
+        assert_eq!(initial_view_from((1280, 63), 1.0), None);
+        assert_eq!(
+            initial_view_from((2400, 1500), 2.0),
+            Some(InitialView {
+                width: 2400,
+                height: 1500,
+                scale_milli: 2000,
+            })
+        );
+        assert_eq!(
+            initial_view_from((1280, 720), 0.0),
+            Some(InitialView {
+                width: 1280,
+                height: 720,
+                scale_milli: 1000,
+            })
+        );
+    }
+
+    #[test]
+    fn resize_gate_waits_for_connected_before_sending_resize() {
+        let s = Session::new(Endpoint::Tcp("127.0.0.1:9070".into()));
+        // Before Status::Connected arrives (e.g. open_session -> show_session
+        // or a window-resize debounce mid-handshake), never queue a Resize.
+        assert!(resize_unneeded(&s, (2400, 1500), 2.0));
+
+        // Once Status::Connected reports a mismatched size or scale, Resize is needed.
+        s.connected.set(true);
+        s.headless.set(true);
+        s.server_view.set((1920, 1080));
+        s.server_scale_milli.set(1000);
+        assert!(!resize_unneeded(&s, (2400, 1500), 2.0));
+        assert!(!resize_unneeded(&s, (1920, 1080), 2.0));
+    }
+
+    #[test]
+    fn resize_gate_skips_matching_initial_view_and_catches_scale_mismatch() {
+        let s = Session::new(Endpoint::Tcp("127.0.0.1:9070".into()));
+        s.connected.set(true);
+        s.headless.set(true);
+        s.server_view.set((2400, 1500));
+        s.server_scale_milli.set(2000);
+
+        // Server honoured initial_view: no redundant Resize even before any
+        // Resize has been sent on this session.
+        assert!(resize_unneeded(&s, (2400, 1500), 2.0));
+        // A different window size or display scale still triggers a Resize.
+        assert!(!resize_unneeded(&s, (1920, 1080), 2.0));
+        assert!(!resize_unneeded(&s, (2400, 1500), 1.25));
+
+        // An older server ignored initial_view and came up at 1920x1080@1:
+        // matching dimensions with a mismatched scale must still Resize.
+        s.server_view.set((1920, 1080));
+        s.server_scale_milli.set(1000);
+        assert!(!resize_unneeded(&s, (1920, 1080), 2.0));
+
+        // Once requested at that scale, a server that rounded the scale does
+        // not trigger an endless Resize loop.
+        s.resize_scale.set(1.35);
+        s.server_scale_milli.set(1333);
+        assert!(resize_unneeded(&s, (1920, 1080), 1.35));
+
+        // Mirrored outputs never change scale, so matching view size suffices.
+        s.reset_resize();
+        s.headless.set(false);
+        s.server_view.set((1920, 1080));
+        s.server_scale_milli.set(500);
+        assert!(resize_unneeded(&s, (1920, 1080), 2.0));
     }
 
     #[test]

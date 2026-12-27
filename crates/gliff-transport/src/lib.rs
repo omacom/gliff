@@ -264,6 +264,7 @@ mod tests {
                 max_height: 1080,
                 chroma: vec![ChromaMode::Dual420],
                 features: vec![],
+                initial_view: None,
             },
         };
         let payload = vec![7u8; 5000];

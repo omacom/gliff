@@ -15,8 +15,8 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_CLIENT_REPEAT,
-    FEATURE_LOCK_STATE, PROTOCOL_VERSION,
+    ClipboardMsg, Codec, InitialView, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST,
+    FEATURE_CLIENT_REPEAT, FEATURE_LOCK_STATE, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -73,6 +73,8 @@ pub enum Status {
         video: String,
         view_width: u32,
         view_height: u32,
+        /// Output scale at the full-quality `view` size, x1000.
+        view_scale_milli: u32,
         fps_cap: u32,
         /// The server serves a dedicated headless output whose frames carry
         /// the compositor-drawn cursor.
@@ -242,6 +244,13 @@ impl Config {
         (self.stream, self.view, self.scale_milli)
     }
 
+    /// Output scale at the full-quality `view` size, x1000, undoing any
+    /// ladder downscale folded into `scale_milli`.
+    fn view_scale_milli(&self) -> u32 {
+        (f64::from(self.scale_milli) * f64::from(self.view.0) / f64::from(self.stream.0.max(1)))
+            .round() as u32
+    }
+
     /// Take a later config. True when the coded stream changed and needs a
     /// new decoder. Keep the requested zoom: each frame clamps it against
     /// its actual size, without another UI request or CPU keyframe.
@@ -340,6 +349,7 @@ pub struct Worker {
     pub status: StdSender<Status>,
     pub input: UnboundedReceiver<ToWorker>,
     pub keymap: Keymap,
+    pub initial_view: Option<InitialView>,
 }
 
 impl Worker {
@@ -371,6 +381,7 @@ impl Worker {
                         self.status,
                         self.input,
                         self.keymap,
+                        self.initial_view,
                     )
                     .await
                 }
@@ -384,6 +395,7 @@ impl Worker {
                         self.status,
                         self.input,
                         self.keymap,
+                        self.initial_view,
                     )
                     .await
                 }
@@ -482,6 +494,7 @@ fn is_legacy_repeat(held_keys: &mut BTreeSet<u32>, keycode: u32, pressed: bool) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session<R, W>(
     rd: R,
     wr: W,
@@ -490,6 +503,7 @@ async fn session<R, W>(
     status: StdSender<Status>,
     mut input: UnboundedReceiver<ToWorker>,
     mut keymap: Keymap,
+    initial_view: Option<InitialView>,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin + 'static,
@@ -511,6 +525,7 @@ where
             vec![ChromaMode::Single420]
         },
         features: features(),
+        initial_view,
     };
     let _ = tokio::time::timeout(FIRST_KEYMAP_WAIT, keymap.wait_for(|k| !k.is_empty())).await;
     let first_keymap = keymap.borrow_and_update().clone();
@@ -583,6 +598,7 @@ where
         video: video_label.clone(),
         view_width: cfg.view.0,
         view_height: cfg.view.1,
+        view_scale_milli: cfg.view_scale_milli(),
         fps_cap: cfg.fps_cap,
         headless,
     });
@@ -940,9 +956,10 @@ where
                 video_label = tier_label(pipeline, &decoder);
                 let _ = status.send(Status::Connected {
                     video: video_label.clone(),
-                    view_width,
-                    view_height,
-                    fps_cap,
+                    view_width: cfg.view.0,
+                    view_height: cfg.view.1,
+                    view_scale_milli: cfg.view_scale_milli(),
+                    fps_cap: cfg.fps_cap,
                     headless,
                 });
             }
@@ -1380,6 +1397,14 @@ mod session_tests {
         F: FnOnce(FakeServer) -> Fut,
         Fut: Future<Output = ()>,
     {
+        with_session_view(None, server)
+    }
+
+    fn with_session_view<F, Fut>(initial_view: Option<InitialView>, server: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(FakeServer) -> Fut,
+        Fut: Future<Output = ()>,
+    {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1400,6 +1425,7 @@ mod session_tests {
                 status_tx,
                 input_rx,
                 keymap_rx,
+                initial_view,
             ));
             let server = server(FakeServer {
                 rd: Framed::new(srd),
@@ -1647,5 +1673,67 @@ mod session_tests {
         assert!(is_legacy_repeat(&mut held, 31, true));
         assert!(!is_legacy_repeat(&mut held, 31, false));
         assert!(!is_legacy_repeat(&mut held, 31, true));
+    }
+
+    #[test]
+    fn session_sends_initial_view_and_reports_view_scale() {
+        let want = InitialView {
+            width: 2400,
+            height: 1500,
+            scale_milli: 2000,
+        };
+        with_session_view(Some(want), |mut server| async move {
+            let hello = server.rd.read_msg::<ClientMsg>().await.unwrap();
+            let ClientMsg::Hello { caps, .. } = hello else {
+                panic!("expected Hello, got {hello:?}");
+            };
+            assert_eq!(caps.initial_view, Some(want));
+            let ack = ServerMsg::HelloAck {
+                version: PROTOCOL_VERSION,
+                session: SessionInfo {
+                    headless: true,
+                    output: "gliff-1".into(),
+                },
+                outputs: Vec::new(),
+                features: features(),
+            };
+            server.wr.write_msg(&ack).await.unwrap();
+            let mut initial = config((2400, 1500), (2400, 1500));
+            if let ServerMsg::StreamConfig { scale_milli, .. } = &mut initial {
+                *scale_milli = 2000;
+            }
+            server.wr.write_msg(&initial).await.unwrap();
+            let seen = server.statuses_until(connected).await;
+            assert!(matches!(
+                seen.last(),
+                Some(Status::Connected {
+                    view_width: 2400,
+                    view_height: 1500,
+                    view_scale_milli: 2000,
+                    headless: true,
+                    ..
+                })
+            ));
+
+            // A half-resolution ladder step halves stream scale_milli, but
+            // view_scale_milli stays at the output's full-quality scale.
+            let mut stepped = config((1200, 750), (2400, 1500));
+            if let ServerMsg::StreamConfig { scale_milli, .. } = &mut stepped {
+                *scale_milli = 1000;
+            }
+            server.wr.write_msg(&stepped).await.unwrap();
+            let seen = server.statuses_until(connected).await;
+            assert!(matches!(
+                seen.last(),
+                Some(Status::Connected {
+                    view_width: 2400,
+                    view_height: 1500,
+                    view_scale_milli: 2000,
+                    headless: true,
+                    ..
+                })
+            ));
+        })
+        .unwrap();
     }
 }
