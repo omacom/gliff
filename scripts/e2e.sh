@@ -105,7 +105,7 @@ run_pipeline() {
     pipe=$($PROBE --instance "$NEST_SIG" --video "$video" pipeline --output "${HN:-e2ecap}" 2>&1)
     status=$?
     hyprctl output remove "${HN:-e2ecap}" >/dev/null 2>&1
-    # The probe fails on a FAIL; its output carries the score and the error.
+    # The explicit tier must pass. Print its score and error on failure.
     [ "$status" = 0 ] || { echo "$pipe" >&2; fail "4:4:4 pipeline ($video)"; }
 }
 [ "$HAS_GPU" = 1 ] && run_pipeline gpu
@@ -235,7 +235,7 @@ hyprctl eval "hl.monitor({ output = \"$rotated\", mode = \"1280x800@60\", positi
 sleep 1
 $PROBE --video cpu --capture shm --instance "$NEST_SIG" pipeline --output "$rotated" >/tmp/gliff-e2e-rotate-cpu.log 2>&1 || fail "rotated CPU pipeline"
 if [ "$HAS_GPU" = 1 ]; then
-    $PROBE --instance "$NEST_SIG" pipeline --output "$rotated" >/tmp/gliff-e2e-rotate-gpu.log 2>&1 || fail "rotated GPU pipeline"
+    $PROBE --video gpu --instance "$NEST_SIG" pipeline --output "$rotated" >/tmp/gliff-e2e-rotate-gpu.log 2>&1 || fail "rotated GPU pipeline"
 fi
 hyprctl output remove "$rotated" >/dev/null 2>&1
 echo "   rotated output CPU/GPU pipelines PASS"
@@ -250,7 +250,7 @@ hyprctl eval "hl.monitor({ output = \"$odd\", mode = \"1281x801@60\", position =
 sleep 1
 $PROBE --video cpu --capture shm --instance "$NEST_SIG" pipeline --output "$odd" >/tmp/gliff-e2e-odd-cpu.log 2>&1 || fail "odd-sized CPU pipeline"
 if [ "$HAS_GPU" = 1 ]; then
-    $PROBE --instance "$NEST_SIG" pipeline --output "$odd" >/tmp/gliff-e2e-odd-gpu.log 2>&1 || fail "odd-sized GPU pipeline"
+    $PROBE --video gpu --instance "$NEST_SIG" pipeline --output "$odd" >/tmp/gliff-e2e-odd-gpu.log 2>&1 || fail "odd-sized GPU pipeline"
 fi
 hyprctl output remove "$odd" >/dev/null 2>&1
 echo "   odd-sized output CPU/GPU pipelines PASS"
