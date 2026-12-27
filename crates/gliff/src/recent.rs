@@ -3,8 +3,10 @@
 //! offer them again as tabs. A reopened window connects to none of them
 //! until its tab is clicked.
 
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+use gtk4::glib::{self, FileSetContentsFlags};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -16,38 +18,66 @@ pub struct Config {
 impl Config {
     /// Where the client keeps its config: `~/.config/gliff/config.toml`.
     pub fn default_path() -> PathBuf {
-        gtk4::glib::user_config_dir()
-            .join("gliff")
-            .join("config.toml")
+        glib::user_config_dir().join("gliff").join("config.toml")
     }
 
     /// Read the config, or start empty when there is none yet. A file that
     /// cannot be parsed is logged and treated as empty, so a hand edit gone
     /// wrong never stops the client from starting.
     pub fn load(path: &Path) -> Self {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "cannot read config");
-                return Self::default();
-            }
-        };
-        match Self::parse(&text) {
-            Ok(config) => config,
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "cannot parse config");
-                Self::default()
-            }
+        Self::read(path).unwrap_or_else(|e| {
+            tracing::warn!(path = %path.display(), error = %e, "cannot read config");
+            Self::default()
+        })
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text).map_err(|e| io::Error::new(ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
         }
     }
 
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let path = if path.is_symlink() {
+            &path.canonicalize()?
+        } else {
+            path
+        };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = toml::to_string(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, text)
+        let text = toml::to_string(self).map_err(io::Error::other)?;
+        // Only keep a broken file when about to replace it. Tab refreshes also load it.
+        if let Err(e) = Self::read(path) {
+            if e.kind() != ErrorKind::InvalidData {
+                return Err(e);
+            }
+            Self::keep_unreadable(path)?;
+        }
+        glib::file_set_contents_full(
+            path,
+            text.as_bytes(),
+            FileSetContentsFlags::CONSISTENT | FileSetContentsFlags::DURABLE,
+            0o600,
+        )
+        .map_err(io::Error::other)
+    }
+
+    fn keep_unreadable(path: &Path) -> io::Result<()> {
+        // A link keeps the entire old file or fails without publishing a partial copy.
+        let mut kept = path.with_extension("toml.unreadable");
+        let mut n = 0;
+        loop {
+            match std::fs::hard_link(path, &kept) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    n += 1;
+                    kept = path.with_extension(format!("toml.unreadable.{n}"));
+                }
+                result => return result,
+            }
+        }
     }
 
     fn parse(text: &str) -> Result<Self, toml::de::Error> {
@@ -171,6 +201,63 @@ mod tests {
     fn parse_reads_the_old_recent_machines_key() {
         let c = Config::parse("recent_machines = [\"a\", \"b\"]").unwrap();
         assert_eq!(c.machines, vec!["a", "b"]);
+    }
+
+    fn test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_unreadable_config_is_kept_aside_before_anything_overwrites_it() {
+        let dir = test_dir();
+        let path = dir.join("config.toml");
+        let broken = b"machines = [\"user@host\"]\n[[[broken";
+        std::fs::write(&path, broken).unwrap();
+        assert_eq!(Config::load(&path), Config::default());
+        Config::default().save(&path).unwrap();
+
+        let truncated = b"machines = ['other@host', '\xc3";
+        std::fs::write(&path, truncated).unwrap();
+        Config::load(&path).save(&path).unwrap();
+        let first = dir.join("config.toml.unreadable");
+        let second = dir.join("config.toml.unreadable.1");
+        assert_eq!(std::fs::read(first).unwrap(), broken);
+        assert_eq!(std::fs::read(second).unwrap(), truncated);
+        assert!(!dir.join("config.toml.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_backup_leaves_the_original_alone() {
+        let dir = test_dir();
+        // The file and a temporary sibling fit NAME_MAX, but the backup name does not.
+        let path = dir.join(format!("{}.toml", "x".repeat(242)));
+        std::fs::write(&path, "broken [").unwrap();
+        assert!(Config::default().save(&path).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "broken [");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_leaves_other_writers_and_open_readers_alone() {
+        let dir = test_dir();
+        let path = dir.join("config.toml");
+        let tmp = dir.join("config.toml.tmp");
+        std::fs::write(&tmp, "in progress").unwrap();
+        std::fs::write(&path, "machines = ['old']").unwrap();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        Config::default().save(&link).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(Config::load(&path), Config::default());
+        assert_eq!(std::fs::read_to_string(tmp).unwrap(), "in progress");
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut old).unwrap();
+        assert_eq!(old, "machines = ['old']");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
