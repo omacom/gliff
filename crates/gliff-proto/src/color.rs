@@ -68,6 +68,29 @@ pub fn yuv444_to_bgra(src: &Yuv444) -> Vec<u8> {
 /// Area-average a BGRA image down to `dw`x`dh`.
 pub fn downscale_bgra(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     let mut out = vec![0u8; dw * dh * 4];
+    // On the half-resolution ladder rungs each box is exactly four pixels.
+    // Rounding the sum once keeps all four channels identical to the area average.
+    if dw.checked_mul(2) == Some(sw) && dh.checked_mul(2) == Some(sh) {
+        let stride = sw * 4;
+        out.par_chunks_mut(dw * 4).enumerate().for_each(|(y, row)| {
+            let start = 2 * y * stride;
+            let (top, bottom) = src[start..start + 2 * stride].split_at(stride);
+            for ((dst, a), b) in row
+                .chunks_exact_mut(4)
+                .zip(top.chunks_exact(8))
+                .zip(bottom.chunks_exact(8))
+            {
+                for c in 0..4 {
+                    let sum = u16::from(a[c])
+                        + u16::from(a[c + 4])
+                        + u16::from(b[c])
+                        + u16::from(b[c + 4]);
+                    dst[c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        });
+        return out;
+    }
     out.par_chunks_mut(dw * 4)
         .enumerate()
         .for_each(|(y, line)| {
@@ -117,6 +140,34 @@ pub fn psnr(a: &[u8], b: &[u8]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downscale_averages_the_entire_box_with_one_rounding_step() {
+        // The last output column or row covers three source pixels when only
+        // one dimension is an exact half. Include alpha in the reference.
+        for (sw, sh, dw, dh) in [(2, 2, 1, 1), (18, 12, 9, 6), (19, 12, 9, 6), (18, 13, 9, 6)] {
+            let src: Vec<u8> = (0..sw * sh * 4).map(|i| (i * 73 + i / 5) as u8).collect();
+            let actual = downscale_bgra(&src, sw, sh, dw, dh);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let rows = y * sh / dh..(y + 1) * sh / dh;
+                    let cols = x * sw / dw..(x + 1) * sw / dw;
+                    let count = rows.len() * cols.len();
+                    for c in 0..4 {
+                        let sum: usize = rows
+                            .clone()
+                            .flat_map(|sy| cols.clone().map(move |sx| (sy * sw + sx) * 4 + c))
+                            .map(|i| usize::from(src[i]))
+                            .sum();
+                        assert_eq!(
+                            actual[(y * dw + x) * 4 + c],
+                            ((sum + count / 2) / count) as u8
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn bgra_yuv444_round_trip_is_high_quality() {
