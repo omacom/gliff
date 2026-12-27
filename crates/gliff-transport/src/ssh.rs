@@ -64,7 +64,7 @@ fn ssh_command(target: &SshTarget) -> Command {
     // No terminal to answer the host-key prompt: trust a host on first
     // connect, as typing "yes" would. A changed key still fails. Only when
     // the user's ssh config leaves the default, since -o would override it.
-    if host_key_checking_is_default(target) {
+    if host_key_checking_is_default(&target.host, &target.ssh_args) {
         cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
     }
     cmd.arg("--")
@@ -75,23 +75,34 @@ fn ssh_command(target: &SshTarget) -> Command {
     cmd
 }
 
-/// Whether ssh's effective StrictHostKeyChecking for this host is the default
-/// `ask`, i.e. neither ssh config nor ssh_args set it.
-fn host_key_checking_is_default(target: &SshTarget) -> bool {
-    let Ok(out) = std::process::Command::new("ssh")
-        .arg("-G")
-        .args(&target.ssh_args)
+/// Build the `ssh -G` probe command used to inspect effective SSH options
+/// for `host`.
+pub fn host_key_probe_command(host: &str, ssh_args: &[String]) -> std::process::Command {
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.arg("-G")
+        .args(ssh_args)
         .arg("--")
-        .arg(&target.host)
+        .arg(host)
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    String::from_utf8_lossy(&out.stdout)
+        .stderr(std::process::Stdio::null());
+    cmd
+}
+
+/// Whether `ssh -G` stdout reports the default `StrictHostKeyChecking ask`
+/// policy, i.e. neither ssh config nor `ssh_args` overrode it.
+pub fn host_key_checking_is_default_output(stdout: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout)
         .lines()
         .any(|l| l == "stricthostkeychecking ask")
+}
+
+/// Whether ssh's effective StrictHostKeyChecking for this host is the default
+/// `ask`, i.e. neither ssh config nor `ssh_args` set it.
+pub fn host_key_checking_is_default(host: &str, ssh_args: &[String]) -> bool {
+    let Ok(out) = host_key_probe_command(host, ssh_args).output() else {
+        return false;
+    };
+    host_key_checking_is_default_output(&out.stdout)
 }
 
 #[cfg(test)]
@@ -108,5 +119,33 @@ mod tests {
             .collect();
         let host = args.iter().position(|a| *a == target.host).unwrap();
         assert_eq!(args[host - 1], "--");
+    }
+
+    #[test]
+    fn host_key_probe_command_guards_host_and_parses_policy() {
+        let cmd = host_key_probe_command("-oProxyCommand=evil", &["-F".into(), "/dev/null".into()]);
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_str().unwrap().to_owned())
+            .collect();
+        let host = args
+            .iter()
+            .position(|a| a == "-oProxyCommand=evil")
+            .unwrap();
+        assert_eq!(args[host - 1], "--");
+
+        assert!(host_key_checking_is_default_output(
+            b"user alice\nstricthostkeychecking ask\n"
+        ));
+        assert!(!host_key_checking_is_default_output(
+            b"stricthostkeychecking accept-new\n"
+        ));
+        assert!(!host_key_checking_is_default_output(
+            b"stricthostkeychecking yes\n"
+        ));
+        assert!(!host_key_checking_is_default_output(
+            b"stricthostkeychecking no\n"
+        ));
+        assert!(!host_key_checking_is_default_output(b""));
     }
 }

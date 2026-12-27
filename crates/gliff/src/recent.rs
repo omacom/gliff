@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     #[serde(default, alias = "recent_machines")]
     pub machines: Vec<String>,
+    /// Where each machine's screen stands, for using it as a screen of this
+    /// one.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub monitors: std::collections::BTreeMap<String, crate::monitor::Settings>,
 }
 
 impl Config {
@@ -69,6 +73,7 @@ impl Config {
     }
 
     pub fn forget(&mut self, machine: &str) {
+        self.monitors.remove(machine);
         self.machines.retain(|m| m != machine);
     }
 
@@ -155,6 +160,13 @@ mod tests {
         let mut c = Config::default();
         c.remember("b");
         c.remember("a");
+        c.monitors.insert(
+            "a".into(),
+            crate::monitor::Settings {
+                side: "left".into(),
+                alignment: "end".into(),
+            },
+        );
         let text = toml::to_string(&c).unwrap();
         assert_eq!(Config::parse(&text).unwrap(), c);
     }
