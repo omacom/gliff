@@ -241,6 +241,26 @@ impl Caps {
         | va::VA_ENC_PACKED_HEADER_PICTURE
         | va::VA_ENC_PACKED_HEADER_SLICE;
 
+    /// Whether the encoder expects gliff to supply packed SPS/PPS/slice
+    /// headers. Stateful encoders (such as Apple AVE via libva-v4l2-request)
+    /// report `VA_ENC_PACKED_HEADER_NONE` (0) and generate bitstream headers
+    /// in firmware instead.
+    pub fn uses_packed_headers(&self) -> bool {
+        self.packed_headers & Self::PACKED_HEADERS == Self::PACKED_HEADERS
+    }
+
+    /// Required horizontal alignment for encoded frame widths, in pixels.
+    /// Stateful V4L2 M2M encoders such as Apple AVE (6070.11.1 firmware on
+    /// M1/M2) require whole-macroblock frame widths and reject narrower
+    /// cropped widths with `-EOPNOTSUPP` at session start.
+    pub fn width_align(&self) -> u32 {
+        if self.uses_packed_headers() {
+            2
+        } else {
+            16
+        }
+    }
+
     /// Whether the encoder can run the way gliff drives it.
     pub fn can_encode(&self) -> Result<()> {
         let Some(entrypoint) = self.encode_entrypoint else {
@@ -253,7 +273,7 @@ impl Caps {
                 self.rate_control
             )));
         }
-        if self.packed_headers & Self::PACKED_HEADERS != Self::PACKED_HEADERS {
+        if self.packed_headers != 0 && !self.uses_packed_headers() {
             return Err(Error::Unsupported(format!(
                 "H.264 encode entrypoint {} does not take packed SPS/PPS/slice headers ({:#x})",
                 entrypoint_name(entrypoint),
@@ -298,4 +318,45 @@ pub fn rate_control_names(bits: u32) -> Vec<&'static str> {
         }
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps_with_packed(packed_headers: u32) -> Caps {
+        Caps {
+            encode_entrypoint: Some(va::VAEntrypointEncSlice),
+            decode: true,
+            rate_control: va::VA_RC_CBR | va::VA_RC_VBR,
+            packed_headers,
+            max_width: 4096,
+            max_height: 2304,
+            decode_max_width: 4096,
+            decode_max_height: 2304,
+        }
+    }
+
+    #[test]
+    fn stateful_encoder_without_packed_headers_is_accepted() {
+        let caps = caps_with_packed(0);
+        assert!(caps.can_encode().is_ok());
+        assert!(!caps.uses_packed_headers());
+        assert_eq!(caps.width_align(), 16);
+    }
+
+    #[test]
+    fn stateless_encoder_with_full_packed_headers_is_accepted() {
+        let caps = caps_with_packed(Caps::PACKED_HEADERS | va::VA_ENC_PACKED_HEADER_RAW_DATA);
+        assert!(caps.can_encode().is_ok());
+        assert!(caps.uses_packed_headers());
+        assert_eq!(caps.width_align(), 2);
+    }
+
+    #[test]
+    fn partial_packed_headers_is_rejected() {
+        let caps = caps_with_packed(va::VA_ENC_PACKED_HEADER_SEQUENCE);
+        assert!(caps.can_encode().is_err());
+        assert!(!caps.uses_packed_headers());
+    }
 }

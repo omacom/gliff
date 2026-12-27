@@ -181,6 +181,14 @@ impl Encoder {
         Ok(H264Encoder::max_coded_extent(&gpu.va_caps))
     }
 
+    /// Required horizontal alignment for encoded frame widths, in pixels.
+    pub fn width_align(gpu: &Gpu) -> u32 {
+        if !gpu.can_va_encode() && gpu.video_encode.is_some() {
+            return 2;
+        }
+        gpu.va_caps.width_align()
+    }
+
     pub fn new(gpu: &Arc<Gpu>, settings: EncoderSettings, dual: bool) -> Result<Self> {
         check_even_size(settings.width, settings.height)?;
         let main = Stream::new(gpu, &settings, 0)?;

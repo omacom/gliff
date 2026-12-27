@@ -40,6 +40,23 @@ impl EncoderSettings {
         let fit = |v: u32| (((v as f64 * scale).floor() as u32) & !1).max(2);
         (fit(width), fit(height))
     }
+
+    /// Like [`Self::fit_extent`], rounding the width down to a multiple of
+    /// `width_align` (a power of two, at least 2) for encoders that require
+    /// macroblock-aligned frame widths.
+    pub fn fit_extent_aligned(
+        width: u32,
+        height: u32,
+        max: (u32, u32),
+        width_align: u32,
+    ) -> (u32, u32) {
+        let align = width_align.max(2);
+        debug_assert!(align.is_power_of_two());
+        let (fw, fh) = Self::fit_extent(width, height, max);
+        let max_w = (max.0 & !15).max(align);
+        let aligned_w = (fw & !(align - 1)).clamp(align.min(max_w), max_w);
+        (aligned_w, fh)
+    }
 }
 
 #[cfg(test)]
@@ -96,5 +113,30 @@ mod tests {
                 "{w}x{h} -> {fw}x{fh}"
             );
         }
+    }
+
+    #[test]
+    fn fit_extent_aligned_rounds_width_to_macroblocks() {
+        let max = (3840, 2160);
+        // Mirrored 5120x2160 fitted to a tiled window width.
+        assert_eq!(
+            EncoderSettings::fit_extent_aligned(2498, 1054, max, 16),
+            (2496, 1054)
+        );
+        // Portrait 2160x3840 scaled down by height produces 1214x2160 -> 1200x2160.
+        assert_eq!(
+            EncoderSettings::fit_extent_aligned(2160, 3840, max, 16),
+            (1200, 2160)
+        );
+        // Already 16-aligned sizes stay unchanged.
+        assert_eq!(
+            EncoderSettings::fit_extent_aligned(3456, 2234, (4096, 2304), 16),
+            (3456, 2234)
+        );
+        // Align 2 matches fit_extent.
+        assert_eq!(
+            EncoderSettings::fit_extent_aligned(2498, 1054, max, 2),
+            (2498, 1054)
+        );
     }
 }
