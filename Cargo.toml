@@ -13,6 +13,7 @@ members = [
     "crates/gliff",
     "crates/gliff-server",
     "crates/gliff-probe",
+    "crates/gliff-cua",
 ]
 
 [workspace.package]
@@ -37,6 +38,8 @@ hypr-input = { path = "crates/hypr-input" }
 gliff-va = { path = "crates/gliff-va" }
 gliff-vk = { path = "crates/gliff-vk" }
 gliff-sw = { path = "crates/gliff-sw" }
+# Members opt in to the `host` feature; a client needs only the protocol types.
+gliff-cua = { path = "crates/gliff-cua", default-features = false }
 openh264 = { version = "0.9", features = ["source"] }
 openh264-sys2 = "0.9"
 
@@ -53,6 +56,13 @@ clap = { version = "4", features = ["derive"] }
 rayon = "1"
 png = "0.17"
 proptest = "1"
+tempfile = "3"
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+flate2 = "1"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 wayland-client = "0.31"
 wayland-backend = "0.3"
