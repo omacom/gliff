@@ -762,6 +762,8 @@ dependencies = [
  "hypr-input",
  "hypr-ipc",
  "hypr-wl",
+ "libc",
+ "rayon",
  "rustix 1.1.4",
  "tokio",
  "tracing",
