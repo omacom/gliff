@@ -20,7 +20,9 @@ use gliff_proto::frame::{HEADER_LEN, MAX_FRAME_BODY, MAX_FRAME_PAYLOAD};
 use minicbor::decode::Decoder;
 use minicbor::{Decode, Encode};
 use std::io::IoSlice;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::Instant;
 
 pub use ssh::{spawn_ssh, SshTarget};
 
@@ -40,6 +42,8 @@ pub enum Error {
     PayloadOverrun { asked: u32, left: u32 },
     #[error("connection closed")]
     Closed,
+    #[error("no data from the peer for {0} s")]
+    Idle(u64),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -62,6 +66,10 @@ pub struct Framed<S> {
     /// Bytes to discard before the next header: a skipped message's payload,
     /// or payload the caller left unread.
     skip_left: u64,
+    /// The longest a read may wait for the next bytes, if set.
+    idle_limit: Option<Duration>,
+    // Keep the same deadline when a select arm cancels and resumes a read.
+    idle_deadline: Option<Instant>,
 }
 
 impl<S> Framed<S> {
@@ -72,7 +80,18 @@ impl<S> Framed<S> {
             pending: None,
             payload_left: 0,
             skip_left: 0,
+            idle_limit: None,
+            idle_deadline: None,
         }
+    }
+
+    /// Fail any read that waits longer than `limit` for its next bytes
+    /// (`Error::Idle`). It restarts whenever bytes arrive, so a large payload
+    /// over a slow link is fine, while a peer that stops partway through one
+    /// is caught rather than waited on until TCP gives up.
+    pub fn set_idle_limit(&mut self, limit: Option<Duration>) {
+        self.idle_limit = limit;
+        self.idle_deadline = None;
     }
 
     pub fn into_inner(self) -> S {
@@ -183,7 +202,7 @@ impl<S: AsyncRead + Unpin> Framed<S> {
 
     async fn discard_skipped(&mut self) -> Result<()> {
         while self.skip_left > 0 {
-            if self.read_buf.is_empty() && self.stream.read_buf(&mut self.read_buf).await? == 0 {
+            if self.read_buf.is_empty() && self.fill().await? == 0 {
                 return Err(Error::Closed);
             }
             let n = self.read_buf.len().min(self.skip_left as usize);
@@ -197,11 +216,25 @@ impl<S: AsyncRead + Unpin> Framed<S> {
         while self.read_buf.len() < n {
             self.read_buf
                 .reserve((n - self.read_buf.len()).max(32 * 1024));
-            if self.stream.read_buf(&mut self.read_buf).await? == 0 {
+            if self.fill().await? == 0 {
                 return Err(Error::Closed);
             }
         }
         Ok(self.read_buf.split_to(n))
+    }
+
+    /// Read whatever has arrived into the buffer, within the idle limit.
+    async fn fill(&mut self) -> Result<usize> {
+        let read = self.stream.read_buf(&mut self.read_buf);
+        let Some(limit) = self.idle_limit else {
+            return Ok(read.await?);
+        };
+        let deadline = *self
+            .idle_deadline
+            .get_or_insert_with(|| Instant::now() + limit);
+        let result = tokio::time::timeout_at(deadline, read).await;
+        self.idle_deadline = None;
+        Ok(result.map_err(|_| Error::Idle(limit.as_secs()))??)
     }
 }
 
@@ -497,6 +530,82 @@ mod tests {
         let key = read_racing(&mut rd, &mut cancelled).await;
         assert!(matches!(key, ClientMsg::Key { .. }));
         assert!(cancelled > 100, "only {cancelled} cancellations");
+        task.await.unwrap();
+    }
+
+    /// A whole message with a 10 000-byte payload, as bytes on the wire.
+    async fn wire_message() -> Vec<u8> {
+        let mut out = Framed::new(Vec::new());
+        let msg = ClientMsg::ClipboardData {
+            id: 1,
+            offset: 0,
+            data_len: 10_000,
+            done: true,
+        };
+        out.write_msg_with_payloads(&msg, &[&vec![5u8; 10_000]])
+            .await
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stops_partway_through_a_payload_is_idle() {
+        use tokio::io::AsyncWriteExt;
+        let wire = wire_message().await;
+        let (mut a, b) = tokio::io::duplex(64 * 1024);
+        let mut rd = Framed::new(b);
+        rd.set_idle_limit(Some(std::time::Duration::from_secs(15)));
+        // The header and half the payload arrive, then nothing: the
+        // connection stays open, as a sleeping host's does.
+        a.write_all(&wire[..wire.len() - 5_000]).await.unwrap();
+        let _: ClientMsg = rd.read_msg().await.unwrap();
+        let started = tokio::time::Instant::now();
+        // A backstop well past the limit, so a missing limit fails rather than hangs.
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(60), rd.read_payload(10_000)).await;
+        let err = read
+            .expect("the idle limit ends the read before the backstop")
+            .unwrap_err();
+        assert!(matches!(err, Error::Idle(15)), "{err}");
+        assert_eq!(started.elapsed().as_secs(), 15);
+        drop(a);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_read_keeps_its_idle_deadline() {
+        let (_peer, stream) = tokio::io::duplex(64);
+        let mut reader = Framed::new(stream);
+        reader.set_idle_limit(Some(Duration::from_secs(15)));
+        for _ in 0..3 {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(4), reader.read_msg::<ClientMsg>())
+                    .await
+                    .is_err()
+            );
+        }
+        let read =
+            tokio::time::timeout(Duration::from_secs(4), reader.read_msg::<ClientMsg>()).await;
+        assert!(matches!(read, Ok(Err(Error::Idle(15)))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_payload_that_keeps_arriving_is_not_idle() {
+        use tokio::io::AsyncWriteExt;
+        let wire = wire_message().await;
+        let (mut a, b) = tokio::io::duplex(64 * 1024);
+        let mut rd = Framed::new(b);
+        rd.set_idle_limit(Some(std::time::Duration::from_secs(15)));
+        // A thousand bytes every ten seconds: well over the limit in all,
+        // never longer than it between bytes.
+        let task = tokio::spawn(async move {
+            for chunk in wire.chunks(1_000) {
+                a.write_all(chunk).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        });
+        let _: ClientMsg = rd.read_msg().await.unwrap();
+        let payload = rd.read_payload(10_000).await.unwrap();
+        assert_eq!(&payload[..], &[5u8; 10_000][..]);
         task.await.unwrap();
     }
 }

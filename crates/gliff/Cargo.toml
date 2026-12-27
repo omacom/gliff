@@ -28,3 +28,6 @@ hypr-ipc.workspace = true
 hypr-input.workspace = true
 serde.workspace = true
 toml = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
