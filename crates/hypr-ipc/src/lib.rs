@@ -224,6 +224,106 @@ impl Instance {
             other => other,
         }
     }
+
+    /// The names of every keyboard, pointer, tablet and touch device.
+    pub fn input_devices(&self) -> Result<Vec<String>> {
+        let devices: Devices = self.request_json("devices")?;
+        let mut names: Vec<String> = [
+            devices.keyboards,
+            devices.mice,
+            devices.tablets,
+            devices.touch,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.name)
+        .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
+    /// Listen for config reloads, which undo `set_device_enabled`.
+    pub fn reloads(&self) -> std::io::Result<Reloads> {
+        let stream = UnixStream::connect(self.dir.join(".socket2.sock"))?;
+        stream.set_nonblocking(true)?;
+        Ok(Reloads {
+            stream,
+            line: Vec::new(),
+        })
+    }
+
+    /// Let the input device `name` reach the compositor or not.
+    pub fn set_device_enabled(&self, name: &str, enabled: bool) -> Result<()> {
+        let keyword = format!("keyword device[{name}]:enabled {}", u8::from(enabled));
+        match self.dispatch(&keyword) {
+            Err(Error::Command { response, .. })
+                if response.contains("non-legacy") || response == "unknown request" =>
+            {
+                self.dispatch(&format!(
+                    "eval hl.device({{ name = {name:?}, enabled = {enabled} }})"
+                ))
+            }
+            other => other,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Devices {
+    #[serde(default)]
+    keyboards: Vec<Device>,
+    #[serde(default)]
+    mice: Vec<Device>,
+    #[serde(default)]
+    tablets: Vec<Device>,
+    #[serde(default)]
+    touch: Vec<Device>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Device {
+    /// Absent on tablet pads and tablet tools.
+    name: Option<String>,
+}
+
+/// The compositor's event socket, read for config reloads only.
+#[derive(Debug)]
+pub struct Reloads {
+    stream: UnixStream,
+    line: Vec<u8>,
+}
+
+impl Reloads {
+    /// Whether the config was reloaded since the last call, without waiting.
+    /// An error means the connection is gone.
+    pub fn take(&mut self) -> std::io::Result<bool> {
+        let mut reloaded = false;
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = match self.stream.read(&mut buf) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(reloaded),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            for &byte in &buf[..n] {
+                if byte == b'\n' {
+                    reloaded |= self.line.starts_with(b"configreloaded>>");
+                    self.line.clear();
+                } else {
+                    self.line.push(byte);
+                }
+            }
+        }
+    }
+}
+
+impl std::os::fd::AsFd for Reloads {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
 }
 
 /// Round a mode down until `scale` divides it into whole logical pixels.
@@ -455,6 +555,87 @@ mod tests {
         });
         assert!(result.is_ok());
         assert_eq!(commands, ["dispatch dpms on gliff-7"]);
+    }
+
+    #[test]
+    fn input_devices_lists_every_kind_once() {
+        let mut names = Vec::new();
+        let (result, commands) = against_socket(
+            &[
+                r#"{"mice": [{"name": "touchpad"}, {"name": "unknown-device"}],
+                 "keyboards": [{"name": "at-keyboard"}, {"name": "touchpad"}],
+                 "tablets": [
+                    {"type": "tabletPad", "belongsTo": {"name": "pen-tablet"}},
+                    {"name": "pen-tablet"},
+                    {"type": "tabletTool"}],
+                 "switches": [{"name": "Lid Switch"}]}"#,
+            ],
+            |i| {
+                names = i.input_devices()?;
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(commands, ["j/devices"]);
+        assert_eq!(
+            names,
+            ["at-keyboard", "pen-tablet", "touchpad", "unknown-device"]
+        );
+    }
+
+    #[test]
+    fn reloads_are_told_from_other_events() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut reloads = Reloads {
+            stream,
+            line: Vec::new(),
+        };
+        assert!(!reloads.take().unwrap());
+        peer.write_all(b"windowtitle>>configreloaded>>\nconfigre")
+            .unwrap();
+        assert!(!reloads.take().unwrap());
+        peer.write_all(b"loaded>>\nworkspace>>2\n").unwrap();
+        assert!(reloads.take().unwrap());
+        assert!(!reloads.take().unwrap());
+        drop(peer);
+        assert!(reloads.take().is_err());
+    }
+
+    #[test]
+    fn set_device_enabled_falls_back_to_lua() {
+        let (result, commands) =
+            against_socket(&["ok"], |i| i.set_device_enabled("at-keyboard", false));
+        assert!(result.is_ok());
+        assert_eq!(commands, ["keyword device[at-keyboard]:enabled 0"]);
+
+        let (result, commands) = against_socket(
+            &[
+                "keyword can't work with non-legacy parsers. Use eval.",
+                "ok",
+            ],
+            |i| i.set_device_enabled("at-keyboard", true),
+        );
+        assert!(result.is_ok());
+        assert_eq!(
+            commands,
+            [
+                "keyword device[at-keyboard]:enabled 1",
+                r#"eval hl.device({ name = "at-keyboard", enabled = true })"#,
+            ]
+        );
+
+        let (result, commands) = against_socket(&["unknown request", "ok"], |i| {
+            i.set_device_enabled("at-keyboard", false)
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            commands,
+            [
+                "keyword device[at-keyboard]:enabled 0",
+                r#"eval hl.device({ name = "at-keyboard", enabled = false })"#,
+            ]
+        );
     }
 
     #[test]
