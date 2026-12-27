@@ -103,6 +103,11 @@ off it to get your own back. Press `Shift+Esc` to get your shortcuts back
 without moving the pointer. `--release-hotkey` changes that key (`ctrl+alt+q`,
 `double-escape`, or `none`).
 
+**Screen lock.** The ⋮ session menu's *Lock remote screen* locks the shown
+machine now. *Lock when disconnecting*, off until you turn it on, locks every
+machine whose connection ends, including one whose client goes silent for
+15 s, and is remembered.
+
 **Clipboard.** Copy on one machine and paste on the other. A copy announces
 only its types, and the contents are sent when the other side asks for them,
 normally when you paste. A paste that takes more than a second shows its

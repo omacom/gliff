@@ -77,6 +77,8 @@ pub enum Status {
         /// The server serves a dedicated headless output whose frames carry
         /// the compositor-drawn cursor.
         headless: bool,
+        /// The server can lock its screen.
+        lockable: bool,
     },
     Stats {
         fps: f32,
@@ -533,6 +535,7 @@ where
     let mut headless = false;
     let mut server_locks = false;
     let mut server_client_repeat = false;
+    let mut lockable = false;
     let (mut cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
@@ -550,6 +553,9 @@ where
                 server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
                 server_client_repeat = features.iter().any(|f| f == FEATURE_CLIENT_REPEAT);
                 headless = session.headless;
+                lockable = features
+                    .iter()
+                    .any(|f| f == gliff_proto::FEATURE_SCREEN_LOCK);
                 got_ack = true;
             }
             ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
@@ -585,6 +591,7 @@ where
         view_height: cfg.view.1,
         fps_cap: cfg.fps_cap,
         headless,
+        lockable,
     });
     let decode_on = match (&decoder, &gpu) {
         (VideoDecoder::Gpu(_), Some(g)) => g.name.as_str(),
@@ -652,6 +659,9 @@ where
                     }
                     cmd = input.recv() => match cmd {
                         Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
+                        Some(ToWorker::Send(
+                            ClientMsg::LockScreen | ClientMsg::LockOnDisconnect { .. },
+                        )) if !lockable => continue,
                         Some(ToWorker::Send(ClientMsg::Key { keycode, pressed }))
                             if !server_client_repeat
                                 && is_legacy_repeat(&mut held_keys, keycode, pressed) =>
@@ -944,6 +954,7 @@ where
                     view_height,
                     fps_cap,
                     headless,
+                    lockable,
                 });
             }
             ServerMsg::CursorShape {
