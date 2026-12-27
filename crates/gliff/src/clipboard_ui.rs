@@ -48,6 +48,29 @@ fn holds_remote_offer(cb: &gdk::Clipboard) -> bool {
     cb.content().is_some_and(|p| p.is::<RemoteProvider>())
 }
 
+/// What holds the local clipboard: a local selection, or the proxy for one
+/// session's server offer. Each session has its own proxy, so a proxy is
+/// only an echo for the session it belongs to.
+enum Held {
+    Local,
+    /// The session behind the proxy, or None once that session has ended.
+    Proxy(Option<UnboundedSender<ToWorker>>),
+}
+
+impl Held {
+    fn of(content: Option<&gdk::ContentProvider>) -> Self {
+        match content.and_then(|p| p.downcast_ref::<RemoteProvider>()) {
+            Some(proxy) => Self::Proxy(proxy.session()),
+            None => Self::Local,
+        }
+    }
+
+    /// Whether this is the proxy for the offer of the session behind `tx`.
+    fn is_proxy_of(&self, tx: &UnboundedSender<ToWorker>) -> bool {
+        matches!(self, Self::Proxy(Some(owner)) if owner.same_channel(tx))
+    }
+}
+
 type Senders = Rc<dyn Fn() -> Vec<UnboundedSender<ToWorker>>>;
 
 /// Report every change of the local clipboard to the workers. Each change
@@ -105,10 +128,34 @@ impl LocalSelection {
     pub fn reoffer(&self) {
         let gen = self.begin();
         if let Some(cb) = clipboard() {
-            if !holds_remote_offer(&cb) {
+            let formats = clipboard_formats(&cb);
+            if !self.reoffer_proxy(&Held::of(cb.content().as_ref()), &formats, gen) {
                 self.read_formats(&cb, gen);
             }
         }
+    }
+
+    /// Offer a clipboard held by a session's proxy, and say whether it was
+    /// one (false: a local selection, which the caller reads and offers).
+    /// The copy came from another session's host, so the session shown now
+    /// may paste it, unless the proxy is its own: that offer would echo.
+    /// Only the formats are sent, with no file list: listing files reads the
+    /// proxy, which fetches and spools every file from the other host, and
+    /// a tab switch must not start that.
+    fn reoffer_proxy(&self, held: &Held, formats: &[String], gen: u64) -> bool {
+        let Held::Proxy(owner) = held else {
+            return false;
+        };
+        if sensitive_selection(formats) {
+            return true;
+        }
+        let mime_types = forwardable_mimes(formats);
+        if let Some(owner) = owner {
+            if !owner.is_closed() && !mime_types.is_empty() {
+                self.send_offer(gen, mime_types, LocalFiles::default(), Some(owner));
+            }
+        }
+        true
     }
 
     /// The local clipboard changed: revoke the current offer in every
@@ -140,12 +187,7 @@ impl LocalSelection {
             return;
         }
         let watch = self.clone();
-        let mimes: Vec<String> = cb
-            .formats()
-            .mime_types()
-            .iter()
-            .map(|m| m.to_string())
-            .collect();
+        let mimes = clipboard_formats(cb);
         let cb = cb.clone();
         glib::MainContext::default().spawn_local(async move {
             let sensitive = sensitive_selection(&mimes);
@@ -166,10 +208,25 @@ impl LocalSelection {
     /// Send offer `gen` once its files are listed, unless a newer offer has
     /// started since.
     pub fn finish(&self, gen: u64, mime_types: Vec<String>, files: LocalFiles) {
+        self.send_offer(gen, mime_types, files, None);
+    }
+
+    /// Send offer `gen` to the sessions shown, but not to `except`, the
+    /// session whose own proxy is being offered.
+    fn send_offer(
+        &self,
+        gen: u64,
+        mime_types: Vec<String>,
+        files: LocalFiles,
+        except: Option<&UnboundedSender<ToWorker>>,
+    ) {
         if self.selection_gen.get() != gen {
             return;
         }
         for tx in (self.shown)() {
+            if except.is_some_and(|owner| owner.same_channel(&tx)) {
+                continue;
+            }
             let _ = tx.send(ToWorker::LocalOffer {
                 mime_types: mime_types.clone(),
                 files: files.clone(),
@@ -177,6 +234,14 @@ impl LocalSelection {
             });
         }
     }
+}
+
+fn clipboard_formats(cb: &gdk::Clipboard) -> Vec<String> {
+    cb.formats()
+        .mime_types()
+        .iter()
+        .map(|m| m.to_string())
+        .collect()
 }
 
 /// Withdraw the current local offer from every session, and say whether the
@@ -236,14 +301,16 @@ async fn local_files(cb: &gdk::Clipboard, mimes: &[String]) -> LocalFiles {
 }
 
 /// Stream the local clipboard's `mime_type` into `reply` for the server;
-/// dropping `reply` marks the end. An error is sent as such. The server's
-/// own offer is refused: reading it would fetch the item back from the
-/// server, which would ask us for it again. `allowed` is asked when the
-/// read starts: a request queued before a tab switch or a new copy must not
-/// read what the clipboard holds now.
+/// dropping `reply` marks the end. An error is sent as such. The offer of the
+/// server that asks (`requester`) is refused: reading it would fetch the
+/// item back from that server, which would ask us for it again. The proxy
+/// for another session's server is read: that is a copy made in another
+/// tab. `allowed` is asked when the read starts: a request queued before a
+/// tab switch or a new copy must not read what the clipboard holds now.
 pub fn read_local(
     mime_type: String,
     reply: Sender<std::io::Result<Bytes>>,
+    requester: WeakUnboundedSender<ToWorker>,
     allowed: impl FnOnce() -> bool + 'static,
 ) {
     glib::MainContext::default().spawn_local(async move {
@@ -255,7 +322,15 @@ pub fn read_local(
         let Some(cb) = clipboard() else {
             return;
         };
-        if holds_remote_offer(&cb) {
+        let is_own_proxy = {
+            let Some(req) = requester.upgrade() else {
+                let error = std::io::Error::other("clipboard session ended");
+                let _ = reply.send(Err(error)).await;
+                return;
+            };
+            Held::of(cb.content().as_ref()).is_proxy_of(&req)
+        };
+        if is_own_proxy {
             let error = std::io::Error::other("clipboard holds the server's offer");
             let _ = reply.send(Err(error)).await;
             return;
@@ -310,9 +385,10 @@ pub fn read_local(
 }
 
 /// Make the server's offer the local selection, or clear ours for an empty
-/// offer. The provider holds the session's sender weakly: it must not keep
-/// a replaced session's input channel open, or that session never learns
-/// the UI has moved on.
+/// offer. An empty offer clears only this server's own proxy: another
+/// session's proxy is a copy that server did not make. The provider holds
+/// the session's sender weakly: it must not keep a replaced session's input
+/// channel open, or that session never learns the UI has moved on.
 pub fn set_remote_offer(
     tx: &UnboundedSender<ToWorker>,
     serial: u32,
@@ -324,7 +400,7 @@ pub fn set_remote_offer(
     };
     let mimes = local_mimes_for_offer(&mime_types, !files.is_empty());
     if mimes.is_empty() {
-        if holds_remote_offer(&cb) {
+        if Held::of(cb.content().as_ref()).is_proxy_of(tx) {
             let _ = cb.set_content(gdk::ContentProvider::NONE);
         }
         return;
@@ -350,6 +426,11 @@ impl RemoteProvider {
         imp.serial.set(serial);
         *imp.mime_types.borrow_mut() = mime_types;
         obj
+    }
+
+    /// The session this proxy belongs to, if it still runs.
+    fn session(&self) -> Option<UnboundedSender<ToWorker>> {
+        self.imp().tx.borrow().as_ref().and_then(|w| w.upgrade())
     }
 }
 
@@ -709,6 +790,151 @@ mod tests {
         assert!(!revoke_for_change(&[], false));
     }
 
+    type Tx = UnboundedSender<ToWorker>;
+    type Rx = tokio::sync::mpsc::UnboundedReceiver<ToWorker>;
+
+    fn session() -> (Tx, Rx) {
+        tokio::sync::mpsc::unbounded_channel()
+    }
+
+    /// The proxy a session's server offer puts on the local clipboard.
+    fn proxy_of(tx: &Tx) -> gdk::ContentProvider {
+        RemoteProvider::new(tx.downgrade(), 1, vec!["text/plain".into()]).upcast()
+    }
+
+    fn held(tx: &Tx) -> Held {
+        Held::of(Some(&proxy_of(tx)))
+    }
+
+    /// A selection with `shown` as the session shown, and its offers.
+    fn selection(shown: &Tx) -> LocalSelection {
+        let shown = shown.clone();
+        LocalSelection::new(Vec::new, move || vec![shown.clone()])
+    }
+
+    fn formats(mimes: &[&str]) -> Vec<String> {
+        mimes.iter().map(|m| m.to_string()).collect()
+    }
+
+    /// The mime types a text copy is offered as.
+    fn text() -> Vec<String> {
+        forwardable_mimes(&formats(&["text/plain"]))
+    }
+
+    /// The offers a session was sent, as the mime types and file count.
+    fn offers(rx: &mut Rx) -> Vec<(Vec<String>, usize)> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let ToWorker::LocalOffer {
+                mime_types, files, ..
+            } = msg
+            {
+                out.push((mime_types, files.entries.len()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_proxy_belongs_only_to_the_session_it_was_made_for() {
+        let (a, _a_rx) = session();
+        let (b, _b_rx) = session();
+        assert!(held(&a).is_proxy_of(&a));
+        assert!(!held(&a).is_proxy_of(&b));
+        assert!(!Held::of(None).is_proxy_of(&a));
+        let local = gdk::ContentProvider::for_bytes("text/plain", &glib::Bytes::from_static(b"x"));
+        assert!(!Held::of(Some(&local)).is_proxy_of(&a));
+    }
+
+    #[test]
+    fn a_proxy_does_not_outlive_its_session() {
+        let (a, a_rx) = session();
+        let proxy = proxy_of(&a);
+        assert!(matches!(Held::of(Some(&proxy)), Held::Proxy(Some(_))));
+        drop((a, a_rx));
+        assert!(matches!(Held::of(Some(&proxy)), Held::Proxy(None)));
+    }
+
+    #[test]
+    fn a_copy_in_one_tab_is_offered_to_the_tab_shown_next() {
+        let (a, _a_rx) = session();
+        let (b, mut b_rx) = session();
+        let watch = selection(&b);
+        let gen = watch.begin();
+        assert!(watch.reoffer_proxy(&held(&a), &formats(&["text/plain"]), gen));
+        assert_eq!(offers(&mut b_rx), [(text(), 0)]);
+    }
+
+    #[test]
+    fn a_tab_is_never_offered_its_own_proxy() {
+        let (a, mut a_rx) = session();
+        let watch = selection(&a);
+        let gen = watch.begin();
+        assert!(watch.reoffer_proxy(&held(&a), &formats(&["text/plain"]), gen));
+        assert_eq!(offers(&mut a_rx), []);
+    }
+
+    #[test]
+    fn a_tab_switch_does_not_list_the_files_of_another_tab() {
+        let (a, _a_rx) = session();
+        let (b, mut b_rx) = session();
+        let watch = selection(&b);
+        let gen = watch.begin();
+        // A files-only copy has nothing to offer without listing the files.
+        let files = formats(&["text/uri-list", "x-special/gnome-copied-files"]);
+        assert!(watch.reoffer_proxy(&held(&a), &files, gen));
+        assert_eq!(offers(&mut b_rx), []);
+        // With text beside the files, only the text goes, and no file list.
+        let both = formats(&["text/uri-list", "text/plain"]);
+        assert!(watch.reoffer_proxy(&held(&a), &both, gen));
+        assert_eq!(offers(&mut b_rx), [(text(), 0)]);
+    }
+
+    #[test]
+    fn a_proxy_of_an_ended_session_is_not_offered() {
+        let (a, a_rx) = session();
+        let (b, mut b_rx) = session();
+        let proxy = proxy_of(&a);
+        drop((a, a_rx));
+        let watch = selection(&b);
+        let gen = watch.begin();
+        let ended = Held::of(Some(&proxy));
+        assert!(watch.reoffer_proxy(&ended, &formats(&["text/plain"]), gen));
+        assert_eq!(offers(&mut b_rx), []);
+    }
+
+    #[test]
+    fn a_local_selection_is_left_to_the_caller_to_read() {
+        let (b, mut b_rx) = session();
+        let watch = selection(&b);
+        let gen = watch.begin();
+        assert!(!watch.reoffer_proxy(&Held::Local, &formats(&["text/plain"]), gen));
+        assert_eq!(offers(&mut b_rx), []);
+    }
+
+    #[test]
+    fn a_sensitive_proxy_is_not_offered_to_another_tab() {
+        let (a, _a_rx) = session();
+        let (b, mut b_rx) = session();
+        let watch = selection(&b);
+        let gen = watch.begin();
+        let secret = formats(&["text/plain", "x-kde-passwordManagerHint"]);
+        assert!(watch.reoffer_proxy(&held(&a), &secret, gen));
+        assert_eq!(offers(&mut b_rx), []);
+    }
+
+    #[test]
+    fn a_proxy_of_a_disconnected_session_is_not_offered() {
+        let (a, a_rx) = session();
+        let (b, mut b_rx) = session();
+        // Worker dropped its receiver, while the UI still holds a sender until reconnect.
+        drop(a_rx);
+        let watch = selection(&b);
+        let gen = watch.begin();
+        assert!(watch.reoffer_proxy(&held(&a), &formats(&["text/plain"]), gen));
+        assert_eq!(offers(&mut b_rx), []);
+    }
+
     #[test]
     #[ignore = "requires an isolated Wayland session; run by scripts/e2e.sh"]
     fn password_manager_selection_cannot_be_offered_or_read() {
@@ -767,7 +993,8 @@ mod tests {
         }
         // A request racing the cleared offer must not read the live secret.
         let (reply, mut read) = tokio::sync::mpsc::channel(2);
-        read_local("text/plain".into(), reply, || true);
+        let requester = sessions.borrow()[0].downgrade();
+        read_local("text/plain".into(), reply, requester, || true);
         let result = loop {
             context.iteration(false);
             if let Ok(result) = read.try_recv() {
