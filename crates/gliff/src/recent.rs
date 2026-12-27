@@ -86,6 +86,27 @@ impl Config {
         self.machines.insert(to, moved);
         true
     }
+
+    /// Shift `machine` one slot left (`right = false`) or right (`right = true`).
+    /// Returns false when `machine` is not in the list or is already at that edge.
+    pub fn shift_machine(&mut self, machine: &str, right: bool) -> bool {
+        let Some(idx) = self.machines.iter().position(|m| m == machine) else {
+            return false;
+        };
+        let target = if right {
+            if idx + 1 >= self.machines.len() {
+                return false;
+            }
+            idx + 1
+        } else {
+            let Some(prev) = idx.checked_sub(1) else {
+                return false;
+            };
+            prev
+        };
+        self.machines.swap(idx, target);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -148,6 +169,28 @@ mod tests {
         assert!(!c.move_machine("x", "a", false));
         assert!(!c.move_machine("a", "x", false));
         assert_eq!(c.machines, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn shift_machine_moves_one_slot_and_clamps_at_edges() {
+        let mut c = Config::default();
+        for m in ["a", "b", "c"] {
+            c.remember(m);
+        }
+        assert!(!c.shift_machine("a", false));
+        assert!(!c.shift_machine("c", true));
+        assert!(!c.shift_machine("missing", true));
+        assert_eq!(c.machines, vec!["a", "b", "c"]);
+
+        assert!(c.shift_machine("b", false));
+        assert_eq!(c.machines, vec!["b", "a", "c"]);
+
+        assert!(c.shift_machine("b", true));
+        assert_eq!(c.machines, vec!["a", "b", "c"]);
+
+        assert!(c.shift_machine("b", true));
+        assert_eq!(c.machines, vec!["a", "c", "b"]);
+        assert!(!c.shift_machine("b", true));
     }
 
     #[test]

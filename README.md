@@ -103,6 +103,33 @@ off it to get your own back. Press `Shift+Esc` to get your shortcuts back
 without moving the pointer. `--release-hotkey` changes that key (`ctrl+alt+q`,
 `double-escape`, or `none`).
 
+**Host-only hotkeys.** To keep specific shortcuts local to gliff even while
+the keyboard is captured, create `~/.config/gliff/hotkeys.toml` (or set
+`GLIFF_HOTKEYS` to a custom path). Gliff never modifies this file, and if it
+is absent nothing changes. Matched chords are intercepted before key
+forwarding, release any held modifiers on the remote machine, and are never
+sent to the remote host. Invalid entries are logged as warnings and ignored.
+
+```toml
+[hotkeys]
+"f11" = "toggle_fullscreen"
+"super+t" = "new_connection"
+"ctrl+tab" = "next_tab"
+"ctrl+shift+tab" = "prev_tab"
+"ctrl+shift+left" = "move_tab_left"
+"ctrl+shift+right" = "move_tab_right"
+"super+w" = "disconnect"
+"super+shift+w" = "forget_machine"
+"super+1" = { action = "connect_machine", machine = "user@host" }
+```
+
+Chords combine modifiers (`super`, `ctrl`, `alt`, `shift`) with key names
+such as `f1`–`f12`, `left`/`right`/`up`/`down`, `tab`, letters, or digits.
+Supported actions: `toggle_fullscreen`, `new_connection`, `next_tab`,
+`prev_tab`, `disconnect`, `forget_machine`, `move_tab_left`,
+`move_tab_right`, and `connect_machine` (either `{ action = "connect_machine",
+machine = "user@host" }` or `"connect_machine:user@host"`).
+
 **Clipboard.** Copy on one machine and paste on the other. A copy announces
 only its types, and the contents are sent when the other side asks for them,
 normally when you paste. A paste that takes more than a second shows its

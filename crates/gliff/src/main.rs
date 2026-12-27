@@ -7,6 +7,7 @@
 
 mod clipboard;
 mod clipboard_ui;
+mod hotkeys;
 mod keymap;
 mod net;
 mod paintable;
@@ -19,7 +20,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, sync_channel, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use adw::prelude::*;
 use clap::Parser;
@@ -29,6 +30,7 @@ use gliff_vk::DisplayFrame;
 use gtk::gdk;
 use gtk::glib;
 use gtk4 as gtk;
+use hotkeys::{HostHotkeys, HostKeyState, HostTarget, KeyDecision, ReleaseHotkey};
 use libadwaita as adw;
 use net::Frame;
 use net::{Endpoint, Picture, Status, Worker};
@@ -125,6 +127,8 @@ struct App {
     add_revealer: gtk::Revealer,
     /// The address bar: Enter connects to the machine typed.
     entry: gtk::Entry,
+    /// Reveals the header bar over the video while fullscreen.
+    top_bar: gtk::Revealer,
     transfers: Rc<clipboard_ui::TransferBars>,
     /// The last number given to a worker. Paste bars are keyed by it, so
     /// jobs of different connections never share a row.
@@ -409,7 +413,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     content.append(&header);
     content.append(&overlay);
     window.set_content(Some(&content));
-    install_fullscreen_bars(
+    let top_bar = install_fullscreen_bars(
         &window,
         &content,
         &overlay,
@@ -422,6 +426,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         tracing::warn!(error = %e, "invalid --release-hotkey; shortcut release disabled");
         ReleaseHotkey::None
     });
+    let host_hotkeys = HostHotkeys::load(&HostHotkeys::default_path());
     let ui = Rc::new(App {
         window: window.clone(),
         video: video.clone(),
@@ -442,6 +447,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         add_btn,
         add_revealer,
         entry: entry.clone(),
+        top_bar,
         transfers,
         connections: Cell::new(0),
         sessions: RefCell::new(Vec::new()),
@@ -456,6 +462,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         keymap: keymap::watch(),
     });
 
+    install_host_hotkeys(&ui, &window, host_hotkeys);
     install_input_handlers(&ui, &video, &window, hotkey);
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
@@ -579,10 +586,9 @@ fn install_address_bar(ui: &Rc<App>, connect_btn: &gtk::Button) {
     }
     {
         let ui = ui.clone();
-        ui.add_btn.clone().connect_clicked(move |_| {
-            show_address_bar(&ui, true);
-            ui.entry.grab_focus();
-        });
+        ui.add_btn
+            .clone()
+            .connect_clicked(move |_| open_address_bar(&ui));
     }
 
     let focus = gtk::EventControllerFocus::new();
@@ -1896,169 +1902,209 @@ fn send_to(s: &Session, msg: ClientMsg) {
     }
 }
 
-/// How the user releases captured shortcuts back to the local compositor.
-#[derive(Clone)]
-enum ReleaseHotkey {
-    None,
-    DoubleTap {
-        keyval: gdk::Key,
-        within: Duration,
-    },
-    Chord {
-        mods: gdk::ModifierType,
-        keyval: gdk::Key,
-    },
+/// Open and focus the address bar, sliding down the fullscreen header bar
+/// first when in fullscreen so the entry is visible and focusable.
+fn open_address_bar(ui: &App) {
+    if ui.window.is_fullscreen() {
+        ui.top_bar.set_reveal_child(true);
+    }
+    show_address_bar(ui, true);
+    ui.entry.grab_focus();
 }
 
-const CHORD_MODS: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK
-    .union(gdk::ModifierType::ALT_MASK)
-    .union(gdk::ModifierType::SHIFT_MASK)
-    .union(gdk::ModifierType::SUPER_MASK);
-
-impl ReleaseHotkey {
-    fn parse(spec: &str) -> Result<Self, String> {
-        let s = spec.trim();
-        if s.is_empty() || s.eq_ignore_ascii_case("none") {
-            return Ok(Self::None);
-        }
-        let lower = s.to_ascii_lowercase();
-        if let Some(rest) = lower
-            .strip_prefix("double-")
-            .or_else(|| lower.strip_prefix("double:"))
-        {
-            return Ok(Self::DoubleTap {
-                keyval: key_from_name(rest)?,
-                within: Duration::from_millis(400),
-            });
-        }
-        let mut mods = gdk::ModifierType::empty();
-        let mut keyval = None;
-        for tok in s.split('+') {
-            match tok.trim().to_ascii_lowercase().as_str() {
-                "" => {}
-                "ctrl" | "control" => mods |= gdk::ModifierType::CONTROL_MASK,
-                "alt" => mods |= gdk::ModifierType::ALT_MASK,
-                "shift" => mods |= gdk::ModifierType::SHIFT_MASK,
-                "super" | "logo" | "win" | "meta" => mods |= gdk::ModifierType::SUPER_MASK,
-                other => keyval = Some(key_from_name(other)?),
-            }
-        }
-        match keyval {
-            Some(keyval) => Ok(Self::Chord { mods, keyval }),
-            None => Err(format!("no key in release hotkey '{spec}'")),
-        }
+fn toggle_fullscreen(ui: &App) {
+    if ui.window.is_fullscreen() {
+        ui.window.unfullscreen();
+    } else {
+        ui.window.fullscreen();
     }
+}
 
-    /// True if this press is the release trigger. For a double-tap it records
-    /// the tap time and returns true only on the quick second press, so the
-    /// first tap still reaches the remote.
-    fn matches(
-        &self,
-        keyval: gdk::Key,
-        state: gdk::ModifierType,
-        unshifted: Option<gdk::Key>,
-        last_tap: &RefCell<Option<Instant>>,
-    ) -> bool {
-        match self {
-            Self::None => false,
-            Self::Chord { mods, keyval: k } => {
-                (same_key(keyval, *k) || unshifted.is_some_and(|base| same_key(base, *k)))
-                    && (state & CHORD_MODS) == *mods
-            }
-            Self::DoubleTap { keyval: k, within } => {
-                if !same_key(keyval, *k) && !unshifted.is_some_and(|base| same_key(base, *k)) {
-                    return false;
-                }
-                let now = Instant::now();
-                let mut lt = last_tap.borrow_mut();
-                match *lt {
-                    Some(prev) if now.duration_since(prev) <= *within => {
-                        *lt = None;
-                        true
-                    }
-                    _ => {
-                        *lt = Some(now);
-                        false
-                    }
-                }
-            }
-        }
+/// Pick the tab name to switch to when stepping forward (`next_tab`) or
+/// backward (`prev_tab`) from `active` across `tabs`, wrapping around.
+/// Returns `None` when there are no tabs or the step stays on `active`.
+fn cycle_tab_target<'a>(
+    tabs: &'a [String],
+    active: Option<&str>,
+    forward: bool,
+) -> Option<&'a str> {
+    if tabs.is_empty() {
+        return None;
     }
-
-    fn describe(&self) -> String {
-        let name = |k: &gdk::Key| {
-            let n = k
-                .name()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "?".into());
-            if n == "Escape" {
-                "Esc".into()
+    let next_idx = match active.and_then(|a| tabs.iter().position(|t| t == a)) {
+        Some(idx) => {
+            if tabs.len() == 1 {
+                return None;
+            }
+            if forward {
+                (idx + 1) % tabs.len()
             } else {
-                n
+                (idx + tabs.len() - 1) % tabs.len()
             }
-        };
-        match self {
-            Self::None => "release disabled".into(),
-            Self::DoubleTap { keyval, .. } => format!("double-tap {}", name(keyval)),
-            Self::Chord { mods, keyval } => {
-                let mut parts = Vec::new();
-                if mods.contains(gdk::ModifierType::CONTROL_MASK) {
-                    parts.push("Ctrl".to_string());
-                }
-                if mods.contains(gdk::ModifierType::ALT_MASK) {
-                    parts.push("Alt".to_string());
-                }
-                if mods.contains(gdk::ModifierType::SHIFT_MASK) {
-                    parts.push("Shift".to_string());
-                }
-                if mods.contains(gdk::ModifierType::SUPER_MASK) {
-                    parts.push("Super".to_string());
-                }
-                parts.push(name(keyval));
-                parts.join("+")
+        }
+        None => {
+            if forward {
+                0
+            } else {
+                tabs.len() - 1
             }
+        }
+    };
+    Some(tabs[next_idx].as_str())
+}
+
+fn fold_empty_address_bar(ui: &App) {
+    if address_bar_in_use(&ui.window, &ui.entry) && ui.entry.text().trim().is_empty() {
+        show_address_bar(ui, false);
+        if active(ui).is_some() && !ui.released.get() {
+            ui.video.grab_focus();
         }
     }
 }
 
-/// True if a pressed keyval is the hotkey's key. GTK reports the keyval with
-/// Shift and Caps Lock applied, so Ctrl+Shift+q arrives as `Q` and Shift+Tab
-/// as `ISO_Left_Tab`; normalize those direct keyvals. The event handler also
-/// translates the hardware key without Shift/Lock for punctuation keys.
-fn same_key(pressed: gdk::Key, key: gdk::Key) -> bool {
-    let unshifted = |k: gdk::Key| {
-        if k == gdk::Key::ISO_Left_Tab {
-            gdk::Key::Tab
-        } else {
-            k.to_lower()
-        }
+fn cycle_tab(ui: &Rc<App>, forward: bool) {
+    let names = tab_names(ui);
+    let current = active(ui).map(|s| s.name.clone());
+    let Some(target) = cycle_tab_target(&names, current.as_deref(), forward) else {
+        return;
     };
-    unshifted(pressed) == unshifted(key)
+    let target = target.to_string();
+    select_tab(ui, &target);
+    fold_empty_address_bar(ui);
 }
 
-/// Resolve a key name to a `gdk::Key`, accepting lower-case and a few aliases.
-fn key_from_name(name: &str) -> Result<gdk::Key, String> {
-    let n = name.trim();
-    let alias = match n.to_ascii_lowercase().as_str() {
-        "esc" => Some("Escape"),
-        "enter" | "return" => Some("Return"),
-        "space" => Some("space"),
-        _ => None,
+fn move_active_tab(ui: &Rc<App>, right: bool) {
+    let Some(s) = active(ui) else {
+        return;
     };
-    let title = {
-        let mut c = n.chars();
-        c.next()
-            .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-            .unwrap_or_default()
+    let mut config = Config::load(&ui.config_path);
+    if config.shift_machine(&s.name, right) {
+        save_config(ui, &config);
+        refresh_tabs(ui);
+    }
+}
+
+fn forget_active_machine(ui: &Rc<App>) {
+    let Some(s) = active(ui) else {
+        return;
     };
-    for cand in alias.iter().copied().chain([n, title.as_str()]) {
-        if !cand.is_empty() {
-            if let Some(k) = gdk::Key::from_name(cand) {
-                return Ok(k);
-            }
+    let name = s.name.clone();
+    stop_session(ui, &name);
+    if Config::load(&ui.config_path).machines.contains(&name) {
+        forget_machine(ui, &name);
+    }
+}
+
+impl HostTarget for Rc<App> {
+    fn toggle_fullscreen(&mut self) {
+        toggle_fullscreen(self);
+    }
+
+    fn new_connection(&mut self) {
+        open_address_bar(self);
+    }
+
+    fn next_tab(&mut self) {
+        cycle_tab(self, true);
+    }
+
+    fn prev_tab(&mut self) {
+        cycle_tab(self, false);
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(s) = active(self) {
+            stop_session(self, &s.name);
         }
     }
-    Err(format!("unknown key '{name}'"))
+
+    fn forget_machine(&mut self) {
+        forget_active_machine(self);
+    }
+
+    fn move_tab_left(&mut self) {
+        move_active_tab(self, false);
+    }
+
+    fn move_tab_right(&mut self) {
+        move_active_tab(self, true);
+    }
+
+    fn connect_machine(&mut self, machine: &str) {
+        select_tab(self, machine);
+        fold_empty_address_bar(self);
+    }
+}
+
+/// Translate `keycode` without Shift or Caps Lock in the active keyboard
+/// layout so shifted punctuation (e.g. `Ctrl+Shift+1` -> `!`) still matches
+/// its base key (`1`).
+fn unshifted_key(
+    controller: &gtk::EventControllerKey,
+    window: &adw::ApplicationWindow,
+    keycode: u32,
+    state: gdk::ModifierType,
+) -> Option<gdk::Key> {
+    let group = controller
+        .current_event()
+        .and_then(|event| {
+            event
+                .downcast_ref::<gdk::KeyEvent>()
+                .map(|key| key.layout())
+        })
+        .unwrap_or(0) as i32;
+    let base_state = state & !(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::LOCK_MASK);
+    gtk::prelude::WidgetExt::display(window)
+        .translate_key(keycode, base_state, group)
+        .map(|(base, _, _, _)| base)
+}
+
+/// Intercept user-configured host-only hotkeys in the window's capture phase,
+/// ahead of `video`'s key forwarding and also while uncaptured.
+fn install_host_hotkeys(ui: &Rc<App>, window: &adw::ApplicationWindow, hotkeys: HostHotkeys) {
+    if hotkeys.is_empty() {
+        return;
+    }
+    let hotkeys = Rc::new(hotkeys);
+    let state = Rc::new(RefCell::new(HostKeyState::default()));
+
+    let key = gtk::EventControllerKey::new();
+    key.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let ui = ui.clone();
+        let window = window.clone();
+        let hotkeys = hotkeys.clone();
+        let key_state = state.clone();
+        key.connect_key_pressed(move |controller, keyval, keycode, mods| {
+            let unshifted = unshifted_key(controller, &window, keycode, mods);
+            let decision = key_state
+                .borrow_mut()
+                .handle_press(&hotkeys, keycode, keyval, mods, unshifted);
+            match decision {
+                KeyDecision::PassThrough => glib::Propagation::Proceed,
+                KeyDecision::Swallow => glib::Propagation::Stop,
+                KeyDecision::Trigger(action) => {
+                    release_pressed_keys(&ui);
+                    let mut target = ui.clone();
+                    action.dispatch(&mut target);
+                    glib::Propagation::Stop
+                }
+            }
+        });
+    }
+    {
+        let key_state = state.clone();
+        key.connect_key_released(move |_, _keyval, keycode, _mods| {
+            key_state.borrow_mut().handle_release(keycode);
+        });
+    }
+    window.add_controller(key);
+
+    window.connect_is_active_notify(move |w| {
+        if !gtk::prelude::GtkWindowExt::is_active(w) {
+            state.borrow_mut().clear();
+        }
+    });
 }
 
 /// Give the keyboard back to the local compositor by dropping video focus,
@@ -2156,26 +2202,14 @@ fn install_input_handlers(
     // every key goes to the remote, ahead of any local handling.
     let key = gtk::EventControllerKey::new();
     key.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let last_tap: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
+    let last_tap = Rc::new(RefCell::new(None));
     {
         let ui = ui.clone();
         let window = window.clone();
         let hotkey = hotkey.clone();
         let last_tap = last_tap.clone();
         key.connect_key_pressed(move |controller, keyval, keycode, state| {
-            let group = controller
-                .current_event()
-                .and_then(|event| {
-                    event
-                        .downcast_ref::<gdk::KeyEvent>()
-                        .map(|key| key.layout())
-                })
-                .unwrap_or(0) as i32;
-            let base_state =
-                state & !(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::LOCK_MASK);
-            let unshifted = gtk::prelude::WidgetExt::display(&window)
-                .translate_key(keycode, base_state, group)
-                .map(|(base, _, _, _)| base);
+            let unshifted = unshifted_key(controller, &window, keycode, state);
             if hotkey.matches(keyval, state, unshifted, &last_tap) {
                 release_pressed_keys(&ui);
                 release_capture(&ui, &window);
@@ -2388,7 +2422,7 @@ fn install_fullscreen_bars(
     header: &adw::HeaderBar,
     fullscreen_btn: &gtk::ToggleButton,
     entry: &gtk::Entry,
-) {
+) -> gtk::Revealer {
     let address_bar_in_use = {
         let (window, entry) = (window.clone(), entry.clone());
         Rc::new(move || address_bar_in_use(&window, &entry))
@@ -2467,6 +2501,8 @@ fn install_fullscreen_bars(
             }
         });
     }
+
+    top
 }
 
 /// Ask the server to match the window, once the size has settled for 200 ms
@@ -2581,6 +2617,7 @@ fn device_scale(ui: &App) -> f64 {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::time::Instant;
 
     type Input = tokio::sync::mpsc::UnboundedReceiver<clipboard::ToWorker>;
 
@@ -2927,99 +2964,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_chord_and_double_and_none() {
-        assert!(matches!(
-            ReleaseHotkey::parse("none").unwrap(),
-            ReleaseHotkey::None
-        ));
-        assert!(matches!(
-            ReleaseHotkey::parse("").unwrap(),
-            ReleaseHotkey::None
-        ));
+    fn cycle_tab_target_wraps_and_handles_empty_or_single() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(cycle_tab_target(&empty, None, true), None);
+        assert_eq!(cycle_tab_target(&empty, Some("a"), false), None);
 
-        match ReleaseHotkey::parse("shift+escape").unwrap() {
-            ReleaseHotkey::Chord { mods, keyval } => {
-                assert_eq!(mods, gdk::ModifierType::SHIFT_MASK);
-                assert_eq!(keyval, gdk::Key::Escape);
-            }
-            _ => panic!("expected chord"),
-        }
+        let one = vec!["a".to_string()];
+        assert_eq!(cycle_tab_target(&one, Some("a"), true), None);
+        assert_eq!(cycle_tab_target(&one, Some("a"), false), None);
+        assert_eq!(cycle_tab_target(&one, None, true), Some("a"));
+        assert_eq!(cycle_tab_target(&one, None, false), Some("a"));
 
-        match ReleaseHotkey::parse("Ctrl+Alt+q").unwrap() {
-            ReleaseHotkey::Chord { mods, .. } => {
-                assert!(mods.contains(gdk::ModifierType::CONTROL_MASK));
-                assert!(mods.contains(gdk::ModifierType::ALT_MASK));
-            }
-            _ => panic!("expected chord"),
-        }
-
-        assert!(matches!(
-            ReleaseHotkey::parse("double-escape").unwrap(),
-            ReleaseHotkey::DoubleTap { .. }
-        ));
-        assert!(ReleaseHotkey::parse("ctrl+alt").is_err());
-    }
-
-    #[test]
-    fn chord_matches_only_with_exact_mods() {
-        let hk = ReleaseHotkey::parse("shift+escape").unwrap();
-        let lt = RefCell::new(None);
-        assert!(hk.matches(gdk::Key::Escape, gdk::ModifierType::SHIFT_MASK, None, &lt));
-        // Bare Escape, no Shift: not a match (so it reaches the remote).
-        assert!(!hk.matches(gdk::Key::Escape, gdk::ModifierType::empty(), None, &lt));
-        // Extra lock bits are ignored.
-        assert!(hk.matches(
-            gdk::Key::Escape,
-            gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::LOCK_MASK,
-            None,
-            &lt
-        ));
-    }
-
-    #[test]
-    fn chord_matches_the_shifted_keyval() {
-        let lt = RefCell::new(None);
-        let ctrl = gdk::ModifierType::CONTROL_MASK;
-        let alt = gdk::ModifierType::ALT_MASK;
-        let shift = gdk::ModifierType::SHIFT_MASK;
-        // GTK reports Ctrl+Shift+q as Q, and Shift+Tab as ISO_Left_Tab.
-        let hk = ReleaseHotkey::parse("ctrl+shift+q").unwrap();
-        assert!(hk.matches(gdk::Key::Q, ctrl | shift, None, &lt));
-        let hk = ReleaseHotkey::parse("shift+tab").unwrap();
-        assert!(hk.matches(gdk::Key::ISO_Left_Tab, shift, None, &lt));
-        // Caps Lock turns q into Q as well.
-        let hk = ReleaseHotkey::parse("ctrl+alt+q").unwrap();
-        let lock = gdk::ModifierType::LOCK_MASK;
-        assert!(hk.matches(gdk::Key::Q, ctrl | alt | lock, None, &lt));
-        assert!(!hk.matches(gdk::Key::W, ctrl | alt, None, &lt));
-    }
-
-    #[test]
-    fn shifted_punctuation_matches_its_unshifted_hardware_key() {
-        let lt = RefCell::new(None);
-        let mods = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
-        for (spec, shifted, base) in [
-            ("ctrl+shift+1", gdk::Key::exclam, gdk::Key::_1),
-            (
-                "ctrl+shift+bracketleft",
-                gdk::Key::braceleft,
-                gdk::Key::bracketleft,
-            ),
-        ] {
-            let hotkey = ReleaseHotkey::parse(spec).unwrap();
-            assert!(hotkey.matches(shifted, mods, Some(base), &lt));
-            assert!(!hotkey.matches(shifted, mods, None, &lt));
-        }
-    }
-
-    #[test]
-    fn double_tap_needs_two_quick_presses() {
-        let hk = ReleaseHotkey::parse("double-escape").unwrap();
-        let lt = RefCell::new(None);
-        let none = gdk::ModifierType::empty();
-        assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // first tap forwarded
-        assert!(hk.matches(gdk::Key::Escape, none, None, &lt)); // quick second releases
-        assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // counter reset
+        let tabs: Vec<String> = ["a", "b", "c"].into_iter().map(String::from).collect();
+        assert_eq!(cycle_tab_target(&tabs, Some("a"), true), Some("b"));
+        assert_eq!(cycle_tab_target(&tabs, Some("b"), true), Some("c"));
+        assert_eq!(cycle_tab_target(&tabs, Some("c"), true), Some("a"));
+        assert_eq!(cycle_tab_target(&tabs, Some("a"), false), Some("c"));
+        assert_eq!(cycle_tab_target(&tabs, Some("c"), false), Some("b"));
+        assert_eq!(cycle_tab_target(&tabs, Some("b"), false), Some("a"));
+        assert_eq!(cycle_tab_target(&tabs, None, true), Some("a"));
+        assert_eq!(cycle_tab_target(&tabs, None, false), Some("c"));
+        assert_eq!(cycle_tab_target(&tabs, Some("missing"), true), Some("a"));
+        assert_eq!(cycle_tab_target(&tabs, Some("missing"), false), Some("c"));
     }
 }
 
