@@ -32,9 +32,20 @@ pub use crate::clipboard::{ClipboardFile, ClipboardItem, ClipboardMsg};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
+/// Optional feature advertised when the server honors
+/// [`ClientMsg::SetStreaming`] to pause and resume video capture/encoding.
+/// Servers advertising this feature must emit a fresh keyframe when resumed
+/// (`paused: false`), because clients rely on it instead of sending a separate
+/// `RequestKeyframe`.
+pub const FEATURE_STREAM_PAUSE: &str = "stream-pause";
+
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_CLIENT_REPEAT];
+pub const FEATURES: &[&str] = &[
+    FEATURE_LOCK_STATE,
+    FEATURE_CLIENT_REPEAT,
+    FEATURE_STREAM_PAUSE,
+];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
@@ -325,6 +336,14 @@ pub enum ClientMsg {
         caps: bool,
         #[n(1)]
         num: bool,
+    },
+    /// Pause or resume video capture and encoding while keeping the session
+    /// (SSH, ping/pong, resize, and clipboard) alive. Sent only to servers
+    /// that advertise [`FEATURE_STREAM_PAUSE`].
+    #[n(18)]
+    SetStreaming {
+        #[n(0)]
+        paused: bool,
     },
 }
 
@@ -651,6 +670,8 @@ mod tests {
                 caps: false,
                 num: true,
             },
+            ClientMsg::SetStreaming { paused: true },
+            ClientMsg::SetStreaming { paused: false },
         ];
         for m in msgs {
             let bytes = minicbor::to_vec(&m).unwrap();

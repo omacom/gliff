@@ -41,6 +41,10 @@ pub enum ToWorker {
     /// Display pixels per stream pixel the decoder should write, so the
     /// picture is drawn 1:1 at an integer scale (see `paintable::layout`).
     Zoom(u32),
+    /// Whether this session's tab is currently visible in a non-suspended
+    /// window. Hidden sessions pause server streaming (when supported) or
+    /// skip colour conversion and display uploads.
+    SetVisible(bool),
     /// The local clipboard changed: refuse requests against the current
     /// offer and stop serving it. A `LocalOffer` may follow.
     RevokeLocal,
@@ -205,7 +209,7 @@ impl Bridge {
     /// A clipboard command from the UI; `Send` is handled by the caller.
     pub fn on_ui(&self, cmd: ToWorker) {
         match cmd {
-            ToWorker::Send(_) | ToWorker::Zoom(_) => {}
+            ToWorker::Send(_) | ToWorker::Zoom(_) | ToWorker::SetVisible(_) => {}
             ToWorker::SawServerOffer(serial) => self.seen_server.set(serial),
             ToWorker::RevokeLocal => {
                 self.local_serial.set(None);
