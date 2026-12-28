@@ -189,6 +189,9 @@ for resize_case in "${resize_cases[@]}"; do
     sleep 1
     mirror=$(hyprctl monitors -j | python3 -c "import sys,json; print(next(m['name'] for m in json.load(sys.stdin) if 'e2emirror' in m['name']))")
     set_monitor "$mirror" 1280x800@60
+    # Notifications are drawn on the focused output. The server skips frames
+    # that did not change, so they have to appear on the one it captures.
+    hyprctl dispatch "hl.dsp.focus({ monitor = \"$mirror\" })" >/dev/null 2>&1
     sleep 1
     server_env=()
     if [ "$resize_case" = shm-fallback ]; then
@@ -308,14 +311,26 @@ echo "   copied files both directions PASS"
 echo "== 10. client keymap reaches compositor clients =="
 "$SERVER" --listen 127.0.0.1:9049 --headless --instance "$NEST_SIG" >/tmp/gliff-e2e-server.log 2>&1 &
 ksp=$!; PIDS+=("$ksp"); sleep 2
-damage & kdp=$!; PIDS+=("$kdp")
+# Outlast the 60 frames below, however slowly the CPU tier delivers them.
+while :; do damage; done & kdp=$!; PIDS+=("$kdp")
+# Notifications show on the focused output, and the server skips identical
+# frames: focus the session's own output once the client has it created.
+focus_gliff_output() {
+    local gmon
+    while :; do
+        gmon=$(hyprctl monitors -j | python3 -c "import sys,json,re; print(next((m['name'] for m in json.load(sys.stdin) if re.fullmatch(r'gliff-\d+', m['name'])), ''))" 2>/dev/null)
+        [ -n "$gmon" ] && hyprctl dispatch "hl.dsp.focus({ monitor = \"$gmon\" })" >/dev/null 2>&1 && return
+        sleep 0.25
+    done
+}
+focus_gliff_output & kfp=$!; PIDS+=("$kfp")
 keyf=$(mktemp); kout=$(mktemp)
 $PROBE --instance "$NEST_SIG" keymap --secs 12 --caps Control_L >"$kout" 2>&1 &
 kwatch=$!; PIDS+=("$kwatch"); sleep 1
 GLIFF_SEND_KEYMAP_OPTIONS=ctrl:nocaps timeout 10 $PROBE --video "$CLIENT_VIDEO" serve-test --connect 127.0.0.1:9049 --frames 60 >"$keyf" 2>&1 \
     || fail "keymap client ($(tail -3 "$keyf" | tr '\n' ' '))"
 wait "$kwatch"
-kill "$kdp" "$ksp" 2>/dev/null
+kill "$kfp" "$kdp" "$ksp" 2>/dev/null
 grep -q "^PASS" "$kout" || fail "client keymap not served ($(tr '\n' ' ' <"$kout"); client said: $(tail -3 "$keyf" | tr '\n' ' '))"
 rm -f "$keyf" "$kout"
 echo "   client keymap PASS"

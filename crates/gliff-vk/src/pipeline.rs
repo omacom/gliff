@@ -645,6 +645,11 @@ impl Decoder {
 struct DecodeStream {
     gpu: Arc<Gpu>,
     dec: H264Decoder,
+    /// Imported Vulkan images, populated by `wait` only after a surface has
+    /// been decoded into and synced. Exporting an undecoded surface breaks
+    /// VA-API drivers such as `libva-v4l2request` that finalize a surface's
+    /// aligned CAPTURE layout on its first decode and reject later decodes
+    /// into an already-exported layout.
     images: Vec<Option<Image>>,
     generation: u64,
     reexport_each_frame: bool,
@@ -692,6 +697,9 @@ impl DecodeStream {
     }
 
     fn last_image(&self) -> Option<&Image> {
+        if self.dec.generation() != self.generation {
+            return None;
+        }
         self.dec
             .last_output()
             .and_then(|i| self.images.get(i))

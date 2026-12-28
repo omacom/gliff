@@ -8,6 +8,7 @@ mod clipboard;
 mod notify;
 mod rate;
 mod session;
+mod stdio;
 mod writer;
 
 use std::future::Future;
@@ -129,8 +130,8 @@ fn main() -> Result<()> {
             let (rd, wr) = tokio::io::split(stream);
             serve(rd, wr, cfg).await
         } else {
-            let rd = tokio::io::stdin();
-            let wr = tokio::io::stdout();
+            let rd = stdio::stdin_reader();
+            let wr = stdio::stdout_writer();
             serve(rd, wr, cfg).await
         }
     });

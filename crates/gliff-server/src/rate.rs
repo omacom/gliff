@@ -598,6 +598,16 @@ impl RateController {
         self.target = self.target.clamp(self.min, self.effective_max());
     }
 
+    /// Capture fell back to the CPU tier mid-session. The link has not
+    /// changed, so keep the target, the start-up phase and the congestion
+    /// history; only the ceiling drops, to `CPU_MAX_BITRATE` unless
+    /// `--bitrate` set one. The CPU stream is never larger than the GPU one,
+    /// so the new floor cannot raise a throttled target.
+    pub fn fall_back_to_cpu(&mut self, pixels: u64, streams: u32, max_fps: u32) {
+        self.fixed_cap = self.fixed_cap.or(Some(CPU_MAX_BITRATE));
+        self.reconfigure(pixels, streams, max_fps);
+    }
+
     pub fn target(&self) -> u32 {
         self.target
     }
@@ -782,18 +792,30 @@ impl LinkEstimator {
     }
 }
 
+/// Default bitrate ceiling on the software (CPU) tier when `--bitrate` is
+/// not set: avoids growing to 50-80 Mbps on LAN where OpenH264 burns CPU
+/// packing near-lossless QP-12 bitstreams.
+pub const CPU_MAX_BITRATE: u32 = 15_000_000;
+
 /// The shortest time between two rebuilds of the CPU encoder for a rate
 /// change that is not a congestion cut.
+#[allow(dead_code)]
 pub const CPU_REBUILD_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Whether the CPU encoder should be rebuilt for a new target. OpenH264
-/// fixes its rate at creation, so every rebuild sends a keyframe, and a
-/// keyframe at screen-content bitrates blurs fine text. The commanded frame
-/// rate follows the measured encode time and swings by a third from frame
-/// to frame on a busy CPU: rebuilding on every swing made one frame in three
-/// a keyframe. So a cut of a quarter or more (congestion) applies at once,
-/// and otherwise only a move of 10% in bitrate or 25% in frame rate does,
-/// at most once per [`CPU_REBUILD_INTERVAL`].
+/// Whether the CPU encoder should apply a live rate update (`SetOption`).
+/// Congestion cuts (<= 75%) apply immediately; other moves use a 5% deadband
+/// to avoid redundant FFI calls without delaying adaptation.
+pub fn cpu_rate_update_due(current: (u32, u32), wanted: (u32, u32)) -> bool {
+    let ((bitrate, framerate), (new_bitrate, new_framerate)) = (current, wanted);
+    let relative = |a: u32, b: u32| (b as f64 - a as f64).abs() / a.max(1) as f64;
+    if (new_bitrate as f64) <= bitrate as f64 * 0.75 {
+        return true;
+    }
+    relative(bitrate, new_bitrate) >= 0.05 || relative(framerate, new_framerate) >= 0.10
+}
+
+/// Legacy rebuild gate (retained for unit-test coverage of rebuild pacing).
+#[allow(dead_code)]
 pub fn cpu_rebuild_due(current: (u32, u32), wanted: (u32, u32), since_rebuild: Duration) -> bool {
     let ((bitrate, framerate), (new_bitrate, new_framerate)) = (current, wanted);
     let relative = |a: u32, b: u32| (b as f64 - a as f64).abs() / a.max(1) as f64;
@@ -1264,5 +1286,56 @@ mod tests {
         let before = ctl.target();
         ctl.reconfigure(1280 * 720, 1, 15);
         assert_eq!(ctl.target(), before.clamp(ctl.min, ctl.effective_max()));
+    }
+
+    #[test]
+    fn cpu_fallback_keeps_a_throttled_rate_and_its_history() {
+        let pixels = 1920 * 1080;
+        let mut sim = Sim::new(pixels, 2, 60);
+        // The link collapses after start-up and the GPU session backs off.
+        sim.run(10.0, 60, 20.0, 50e6);
+        sim.run(10.0, 60, 20.0, 1.5e6);
+        let throttled = sim.ctl.target();
+        assert!(throttled < INITIAL_BPS, "target {throttled}");
+        assert!(!sim.ctl.is_slow_start());
+        let last_congestion = sim.ctl.last_congestion;
+        assert!(last_congestion.is_some());
+
+        sim.ctl.fall_back_to_cpu(pixels, 2, 60);
+        assert_eq!(sim.ctl.target(), throttled);
+        assert!(!sim.ctl.is_slow_start());
+        assert_eq!(sim.ctl.last_congestion, last_congestion);
+
+        // The same congested link never sees the startup bitrate again.
+        for _ in 0..50 {
+            sim.run(0.1, 60, 20.0, 1.5e6);
+            assert!(!sim.ctl.is_slow_start());
+            assert!(sim.ctl.target() < INITIAL_BPS, "{}", sim.ctl.target());
+        }
+    }
+
+    #[test]
+    fn cpu_fallback_lowers_a_high_rate_to_the_cpu_ceiling() {
+        let pixels = 1920 * 1080;
+        let fast = |cap| {
+            let mut ctl = RateController::new(pixels, 2, 60, cap);
+            ctl.target = ctl.effective_max();
+            ctl.slow_start = false;
+            ctl
+        };
+
+        let mut ctl = fast(None);
+        assert!(ctl.target() > CPU_MAX_BITRATE);
+        ctl.fall_back_to_cpu(pixels, 2, 60);
+        assert_eq!(ctl.target(), CPU_MAX_BITRATE);
+        assert!(!ctl.is_slow_start());
+        // A later ladder step keeps the CPU ceiling.
+        ctl.reconfigure(pixels, 2, 60);
+        assert_eq!(ctl.effective_max(), CPU_MAX_BITRATE);
+
+        // An explicit `--bitrate` still wins over the CPU default.
+        let mut ctl = fast(Some(20_000_000));
+        ctl.fall_back_to_cpu(pixels, 2, 60);
+        assert_eq!(ctl.target(), 20_000_000);
     }
 }
