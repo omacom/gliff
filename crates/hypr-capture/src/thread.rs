@@ -289,13 +289,13 @@ fn run(
             )))
         }
         Err(_) if cfg.mode == CaptureMode::Shm && shm.is_some() => {
-            tracing::info!("capturing into wl_shm as requested (CPU video pipeline only)");
+            tracing::info!("capturing into wl_shm as requested");
             None
         }
         Err(why) if shm.is_some() => {
             tracing::warn!(
                 %why,
-                "dmabuf capture unavailable; capturing into wl_shm (CPU video pipeline only)"
+                "dmabuf capture unavailable; capturing into wl_shm"
             );
             None
         }

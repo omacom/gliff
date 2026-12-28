@@ -44,7 +44,7 @@ pub struct Config {
     pub video: VideoMode,
     /// Dual-stream 4:4:4 on the CPU tier too (it defaults to Single420).
     pub full_chroma: bool,
-    /// What the capture ring is made of; `Shm` implies the CPU tier.
+    /// What the capture ring is made of.
     pub capture: CaptureMode,
 }
 
@@ -128,7 +128,7 @@ where
     .await?;
     tracing::info!(output = %output.name, output.width, output.height, headless = output.is_headless(), "session output ready");
 
-    let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
+    let video = VideoTier::open(cfg.video, &cfg.render_node);
     let codec = Codec::H264;
     writer
         .write_msg(&ServerMsg::HelloAck {
@@ -183,9 +183,8 @@ where
         .await?;
 
     let (cap_tx, mut cap_rx) = mpsc::unbounded_channel();
-    // The GPU tier imports the captured dmabuf, so it cannot take the wl_shm
-    // ring the CPU tier falls back to when no linear dmabuf is offered.
-    let allow_shm = !matches!(video, VideoTier::Gpu(_));
+    let gpu_shm = cfg.capture == CaptureMode::Shm;
+    let allow_shm = gpu_shm || !matches!(video, VideoTier::Gpu(_));
     let capturer = report_setup(
         &mut writer,
         shutdown.as_mut(),
@@ -263,6 +262,7 @@ where
         stream,
         encoder_max,
         gpu_encoded: false,
+        gpu_shm,
         require_shm: false,
         client_extent: (caps.max_width, caps.max_height),
         caps,
@@ -503,6 +503,8 @@ struct Session {
     /// A GPU encode has succeeded, so a later failure is not a broken
     /// driver path to fall back from.
     gpu_encoded: bool,
+    /// The capture mode explicitly requests a shared-memory ring.
+    gpu_shm: bool,
     /// The CPU fallback has asked for a new ring; reject queued dmabuf frames.
     require_shm: bool,
     caps: ClientCaps,
@@ -1224,13 +1226,13 @@ impl Session {
         frame: &CapturedFrame,
         app_limited: bool,
     ) -> Result<Option<usize>> {
-        // A resize can make GBM allocation fail after GPU encoding has
-        // already succeeded. Switch tiers before importing the shm frame.
-        if frame.buffer.is_shm() && matches!(self.video, VideoTier::Gpu(_)) {
+        let is_shm = frame.buffer.is_shm();
+        // Retain CPU fallback if automatic capture drops dmabufs, including
+        // when a resize makes the GBM allocation fail.
+        if is_shm && !self.gpu_shm && matches!(self.video, VideoTier::Gpu(_)) {
             tracing::warn!("capture fell back to wl_shm; falling back to the CPU pipeline");
             self.fall_back_to_cpu()?;
         }
-        let (width, height) = self.stream;
         let key = std::mem::take(&mut self.want_keyframe);
         let t0 = Instant::now();
         let encoded = match self.encoder.encode(frame, self.stream, key) {
@@ -1238,22 +1240,27 @@ impl Session {
             Err(e) if matches!(self.video, VideoTier::Gpu(_)) && !self.gpu_encoded => {
                 tracing::warn!(error = %format!("{e:#}"), "the first GPU encode failed; falling back to the CPU pipeline");
                 self.fall_back_to_cpu()?;
-                // A tiled NVIDIA dmabuf cannot be read by the CPU. Replace
-                // the capture ring and wait for a fresh shared-memory frame.
-                self.require_shm = true;
-                self.pending = None;
-                self.last_frame = None;
-                self.refines = MAX_REFINES;
-                self.want_keyframe = true;
-                self.encode_us = 0.0;
-                self.capturer().use_shm()?;
-                self.capture_asked = true;
-                return Ok(None);
+                if !is_shm {
+                    // A tiled NVIDIA dmabuf cannot be read by the CPU. Replace
+                    // the capture ring and wait for a fresh shared-memory frame.
+                    self.require_shm = true;
+                    self.pending = None;
+                    self.last_frame = None;
+                    self.refines = MAX_REFINES;
+                    self.want_keyframe = true;
+                    self.encode_us = 0.0;
+                    self.capturer().use_shm()?;
+                    self.capture_asked = true;
+                    return Ok(None);
+                }
+                let key = std::mem::take(&mut self.want_keyframe);
+                self.encoder.encode(frame, self.stream, key)?
             }
             Err(e) => return Err(e),
         };
         self.gpu_encoded = true;
         let enc_us = t0.elapsed().as_micros();
+        let (width, height) = self.stream;
         let aux = encoded.aux.unwrap_or_default();
         let msg = ServerMsg::VideoFrame {
             frame_id: self.frame_id,
@@ -1314,14 +1321,9 @@ impl VideoTier {
     /// compute or a VA-API H.264 encoder falls back to the CPU instead of
     /// failing; a GPU whose encoder cannot then be created falls back in
     /// `VideoStart`, and one whose first encode fails in `encode_and_send`.
-    fn open(mode: VideoMode, capture: CaptureMode, render_node: &std::path::Path) -> Self {
+    fn open(mode: VideoMode, render_node: &std::path::Path) -> Self {
         if mode == VideoMode::Cpu {
-            tracing::info!("using the CPU video pipeline as requested");
-            return Self::Cpu;
-        }
-        if capture == CaptureMode::Shm {
-            // Only the CPU pipeline can read a wl_shm frame.
-            tracing::info!("using the CPU video pipeline for wl_shm capture");
+            tracing::info!("using the CPU video pipeline");
             return Self::Cpu;
         }
         if !render_node.exists() {
@@ -1484,9 +1486,9 @@ impl VideoEncoder {
         }
     }
 
-    /// Encode a captured frame at `stream` size: the GPU imports the dmabuf
-    /// and scales in its split shader; the CPU maps the buffer and scales
-    /// the pixels before converting.
+    /// Encode a captured frame at `stream` size. GPU dmabuf imports scale
+    /// in the split shader. Shared-memory uploads and CPU encoding read
+    /// and scale the pixels before converting.
     fn encode(
         &mut self,
         frame: &CapturedFrame,
@@ -1494,12 +1496,7 @@ impl VideoEncoder {
         force_keyframe: bool,
     ) -> Result<EncodedFrame> {
         match self {
-            Self::Gpu(enc) => {
-                anyhow::ensure!(
-                    !frame.buffer.is_shm(),
-                    "the GPU tier needs dmabuf capture, but capture fell back to wl_shm (no linear \
-                     dmabuf, no dmabuf global or no render node); run with --video cpu"
-                );
+            Self::Gpu(enc) if !frame.buffer.is_shm() => {
                 let info = &frame.buffer.info;
                 let fourcc = drm_fourcc::DrmFourcc::try_from(info.fourcc).map_err(|_| {
                     anyhow::anyhow!("capture fourcc {:#x} is not a DRM format", info.fourcc)
@@ -1524,26 +1521,9 @@ impl VideoEncoder {
                     force_keyframe,
                 )?)
             }
+            Self::Gpu(enc) => Ok(enc.encode_bgra(&read_pixels(frame, stream)?, force_keyframe)?),
             Self::Cpu(enc) => {
-                let t0 = Instant::now();
-                let image = frame.read_bgra()?;
-                tracing::debug!(
-                    read_us = t0.elapsed().as_micros(),
-                    "read the captured frame"
-                );
-                let (w, h) = (stream.0 as usize, stream.1 as usize);
-                let pixels = if (image.width, image.height) == (w, h) {
-                    image.pixels
-                } else {
-                    gliff_proto::color::downscale_bgra(
-                        &image.pixels,
-                        image.width,
-                        image.height,
-                        w,
-                        h,
-                    )
-                };
-                let f = enc.encode_bgra(&pixels, force_keyframe)?;
+                let f = enc.encode_bgra(&read_pixels(frame, stream)?, force_keyframe)?;
                 Ok(EncodedFrame {
                     main: f.main,
                     aux: f.aux,
@@ -1551,6 +1531,27 @@ impl VideoEncoder {
                 })
             }
         }
+    }
+}
+
+fn read_pixels(frame: &CapturedFrame, stream: (u32, u32)) -> Result<Vec<u8>> {
+    let t0 = Instant::now();
+    let image = frame.read_bgra()?;
+    tracing::debug!(
+        read_us = t0.elapsed().as_micros(),
+        "read the captured frame"
+    );
+    let (w, h) = (stream.0 as usize, stream.1 as usize);
+    if (image.width, image.height) == (w, h) {
+        Ok(image.pixels)
+    } else {
+        Ok(gliff_proto::color::downscale_bgra(
+            &image.pixels,
+            image.width,
+            image.height,
+            w,
+            h,
+        ))
     }
 }
 

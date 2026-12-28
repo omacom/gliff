@@ -47,6 +47,11 @@ pub enum VideoMode {
 impl VideoMode {
     /// `cpu` or `gpu` from the CLI, else `GLIFF_VIDEO`, else `Gpu`.
     pub fn resolve(cli: Option<&str>) -> Self {
+        Self::resolve_explicit(cli).unwrap_or(Self::Gpu)
+    }
+
+    /// Resolve a CLI or environment preference without choosing a default.
+    pub fn resolve_explicit(cli: Option<&str>) -> Option<Self> {
         let parse = |s: &str, from: &str| match s {
             "gpu" => Some(Self::Gpu),
             "cpu" => Some(Self::Cpu),
@@ -56,12 +61,11 @@ impl VideoMode {
             }
         };
         if let Some(mode) = cli.and_then(|s| parse(s, "--video")) {
-            return mode;
+            return Some(mode);
         }
         std::env::var("GLIFF_VIDEO")
             .ok()
             .and_then(|s| parse(&s, "GLIFF_VIDEO"))
-            .unwrap_or(Self::Gpu)
     }
 }
 
