@@ -303,8 +303,9 @@ virgl on, where the dmabuf fills with zeros because the rendered pixels live
 host-side (#49). A GPU the compositor does not render on behaves the same
 (NVIDIA-primary hybrids, #41). Nothing automatic can tell these apart from a
 black screen, so `gliff-server --capture shm` (or `GLIFF_CAPTURE=shm`)
-skips the render node altogether and captures into wl_shm from the start;
-the server then takes the CPU tier, since only it can read those frames.
+captures into wl_shm from the start and uses CPU encoding by default.
+Add `--video gpu` (or set `GLIFF_VIDEO=gpu`) to upload captured pixels
+to the encoding GPU, which can be selected with `--render-node`.
 `--capture dmabuf` is the opposite: no wl_shm fallback of any kind, for
 telling a capture failure apart from a fallback. `gliff-probe --capture shm
 capture` and `gliff-probe --video cpu --capture shm pipeline` exercise the
@@ -315,9 +316,9 @@ requesting, gets frames; a headless output renders reliably.
 If a later resize makes GBM allocation fail, capture can switch to wl_shm
 mid-session. The server then switches from GPU to CPU encoding, refits the
 stream to the CPU encoder's limits, and sends a new StreamConfig before
-resuming with a keyframe. A failed first GPU encode also switches capture
-to wl_shm and waits for a fresh frame, rather than trying to map the failed
-GPU buffer on the CPU.
+resuming with a keyframe. If the first GPU encode fails, the server switches
+to CPU encoding and uses the captured frame if it is already in wl_shm.
+For a failed dmabuf encode, it requests a fresh wl_shm frame.
 
 ## Known limitations recorded from code review (not yet fixed)
 

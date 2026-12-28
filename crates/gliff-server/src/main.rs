@@ -20,6 +20,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 
+use gliff_sw::VideoMode;
+use hypr_capture::CaptureMode;
 use hypr_wl::Target;
 
 #[derive(Parser)]
@@ -72,11 +74,18 @@ struct Cli {
     /// Capture buffers: `auto` (dmabufs, falling back to wl_shm when the
     /// compositor offers no dmabuf or the render node cannot allocate),
     /// `dmabuf` (never wl_shm) or `shm` (the compositor reads each frame back
-    /// into wl_shm; for a dmabuf that allocates but is never filled, such as
-    /// a VM's virtio-gpu, and takes the CPU video pipeline). Overrides the
-    /// GLIFF_CAPTURE environment variable.
+    /// into wl_shm, with CPU encoding by default or a GPU upload with
+    /// `--video gpu`). Overrides the GLIFF_CAPTURE environment variable.
     #[arg(long, value_parser = ["auto", "dmabuf", "shm"])]
     capture: Option<String>,
+}
+
+// Uploading wl_shm frames costs an extra copy. Only opt in explicitly.
+fn video_mode(capture: CaptureMode, requested: Option<VideoMode>) -> VideoMode {
+    requested.unwrap_or(match capture {
+        CaptureMode::Shm => VideoMode::Cpu,
+        CaptureMode::Auto | CaptureMode::Dmabuf => VideoMode::Gpu,
+    })
 }
 
 fn main() -> Result<()> {
@@ -96,6 +105,7 @@ fn main() -> Result<()> {
         instance: cli.instance.clone(),
     };
     let render_node = hypr_capture::render_node_for_target(cli.render_node.as_deref(), &target);
+    let capture = CaptureMode::resolve(cli.capture.as_deref());
     let cfg = session::Config {
         target,
         output: if cli.headless {
@@ -106,9 +116,9 @@ fn main() -> Result<()> {
         render_node,
         low_bandwidth: cli.low_bandwidth,
         bitrate: cli.bitrate,
-        video: gliff_sw::VideoMode::resolve(cli.video.as_deref()),
+        video: video_mode(capture, VideoMode::resolve_explicit(cli.video.as_deref())),
         full_chroma: cli.full_chroma,
-        capture: hypr_capture::CaptureMode::resolve(cli.capture.as_deref()),
+        capture,
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -193,6 +203,26 @@ fn validate_listen_addresses(addresses: &[std::net::SocketAddr], allow_remote: b
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shm_gpu_upload_is_opt_in() {
+        use CaptureMode::{Auto, Dmabuf, Shm};
+        use VideoMode::{Cpu, Gpu};
+        assert_eq!(video_mode(Shm, None), Cpu);
+        for capture in [Auto, Dmabuf] {
+            assert_eq!(video_mode(capture, None), Gpu);
+        }
+        for capture in [Auto, Dmabuf, Shm] {
+            assert_eq!(
+                video_mode(capture, VideoMode::resolve_explicit(Some("gpu"))),
+                Gpu
+            );
+            assert_eq!(
+                video_mode(capture, VideoMode::resolve_explicit(Some("cpu"))),
+                Cpu
+            );
+        }
+    }
+
     #[test]
     fn development_listener_requires_loopback_or_explicit_opt_in() {
         for addr in ["0.0.0.0:9000", "[::]:9000", "192.168.1.2:9000"] {

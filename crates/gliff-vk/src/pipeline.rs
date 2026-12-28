@@ -257,7 +257,7 @@ impl Encoder {
         result
     }
 
-    /// Encode packed BGRA pixels (tests and the probe; one extra upload).
+    /// Encode packed BGRA pixels, uploading them before conversion.
     pub fn encode_bgra(&mut self, bgra: &[u8], force_keyframe: bool) -> Result<EncodedFrame> {
         let (w, h) = (self.settings.width, self.settings.height);
         let staging = HostBuffer::new(&self.gpu, bgra.len(), vk::BufferUsageFlags::TRANSFER_SRC)?;

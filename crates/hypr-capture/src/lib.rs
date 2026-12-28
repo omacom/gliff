@@ -69,7 +69,7 @@ pub enum CaptureMode {
     /// wl_shm only, without touching the render node: the compositor reads
     /// each frame back for us. For a dmabuf that allocates but is never
     /// filled (QEMU virtio-gpu with virgl, a GPU the compositor does not
-    /// render on). Only the CPU video pipeline can read these frames.
+    /// render on).
     Shm,
 }
 
@@ -210,7 +210,7 @@ impl std::fmt::Debug for CaptureBuffer {
 }
 
 impl CaptureBuffer {
-    /// True for a wl_shm buffer, which only the CPU path can read.
+    /// True for a wl_shm buffer, whose pixels are read through its memfd.
     pub fn is_shm(&self) -> bool {
         matches!(self.backing, Backing::Shm(_))
     }
