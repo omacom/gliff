@@ -335,20 +335,44 @@ pub struct DisplayFrame {
     pub modifier: u64,
     /// Display pixels per stream pixel, see [`Decoder::set_zoom`].
     pub zoom: u32,
-    ring: u64,
+    generation: u64,
     index: usize,
     release: Sender<(u64, usize)>,
 }
 
 impl Drop for DisplayFrame {
     fn drop(&mut self) {
-        let _ = self.release.send((self.ring, self.index));
+        let _ = self.release.send((self.generation, self.index));
     }
 }
 
 /// Display images kept by the client decoder: one being written, one on
 /// screen, one in transit between the two.
 const DISPLAY_RING: usize = 3;
+
+/// A timed-out slot can be handed out again while GTK still holds its old
+/// frame. Only the current frame's release can make the slot available.
+#[derive(Clone, Copy, Default)]
+struct OutputSlot {
+    generation: u64,
+    busy: bool,
+}
+
+impl OutputSlot {
+    fn hand_out(&mut self) -> u64 {
+        self.generation += 1;
+        self.busy = true;
+        self.generation
+    }
+
+    fn release(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.busy = false;
+        true
+    }
+}
 
 /// Client side: one decoder object per stream.
 pub struct Decoder {
@@ -359,10 +383,7 @@ pub struct Decoder {
     main: DecodeStream,
     aux: Option<DecodeStream>,
     outputs: Vec<(Image, ExportedDmabuf)>,
-    /// Counts output rings; a release from an older ring is ignored.
-    ring: u64,
-    /// Images handed out as `DisplayFrame`s and not yet dropped.
-    busy: Vec<bool>,
+    slots: [OutputSlot; DISPLAY_RING],
     /// Busy images in hand-out order, oldest first.
     handed_out: std::collections::VecDeque<usize>,
     release_tx: Sender<(u64, usize)>,
@@ -393,8 +414,7 @@ impl Decoder {
                 None
             },
             outputs,
-            ring: 0,
-            busy: vec![false; DISPLAY_RING],
+            slots: [OutputSlot::default(); DISPLAY_RING],
             handed_out: std::collections::VecDeque::new(),
             release_tx,
             release_rx,
@@ -442,8 +462,9 @@ impl Decoder {
         self.compute.wait()?;
         let outputs = Self::output_ring(&self.gpu, self.width * zoom, self.height * zoom)?;
         self.outputs = outputs;
-        self.ring += 1;
-        self.busy = vec![false; DISPLAY_RING];
+        for slot in &mut self.slots {
+            slot.busy = false;
+        }
         self.handed_out.clear();
         self.readback = None;
         self.zoom = zoom;
@@ -494,10 +515,10 @@ impl Decoder {
 
     fn hand_out(&mut self, idx: usize) -> Result<DisplayFrame> {
         let (_, dmabuf) = &self.outputs[idx];
-        self.busy[idx] = true;
+        let fd = dmabuf.fd.as_fd().try_clone_to_owned()?;
         self.handed_out.push_back(idx);
         Ok(DisplayFrame {
-            fd: dmabuf.fd.as_fd().try_clone_to_owned()?,
+            fd,
             width: dmabuf.width,
             height: dmabuf.height,
             stride: dmabuf.stride,
@@ -505,7 +526,7 @@ impl Decoder {
             fourcc: dmabuf.fourcc,
             modifier: dmabuf.modifier,
             zoom: self.zoom,
-            ring: self.ring,
+            generation: self.slots[idx].hand_out(),
             index: idx,
             release: self.release_tx.clone(),
         })
@@ -553,7 +574,7 @@ impl Decoder {
             while let Ok(r) = self.release_rx.try_recv() {
                 self.mark_free(r);
             }
-            if let Some(i) = self.busy.iter().position(|b| !b) {
+            if let Some(i) = self.slots.iter().position(|slot| !slot.busy) {
                 return i;
             }
             match self.release_rx.recv_timeout(Duration::from_millis(100)) {
@@ -563,19 +584,17 @@ impl Decoder {
                     // one least likely to still be on screen.
                     if let Some(i) = self.handed_out.pop_front() {
                         tracing::warn!(image = i, "display frame not released; reusing the oldest");
-                        self.busy[i] = false;
+                        self.slots[i].busy = false;
                     }
                 }
             }
         }
     }
 
-    fn mark_free(&mut self, (ring, i): (u64, usize)) {
-        if ring != self.ring {
-            return;
+    fn mark_free(&mut self, (generation, i): (u64, usize)) {
+        if self.slots[i].release(generation) {
+            self.handed_out.retain(|&h| h != i);
         }
-        self.busy[i] = false;
-        self.handed_out.retain(|&h| h != i);
     }
 
     fn decode_to_output(&mut self, main: &[u8], aux: &[u8]) -> Result<Option<usize>> {
@@ -820,6 +839,18 @@ mod tests {
     use super::*;
 
     use gliff_va::h264::annexb::{nal_units, NAL_SPS};
+
+    #[test]
+    fn a_late_release_cannot_free_a_reused_output() {
+        let mut slot = OutputSlot::default();
+        let old = slot.hand_out();
+        slot.busy = false; // the display missed the release deadline
+        let current = slot.hand_out();
+        assert!(!slot.release(old));
+        assert!(slot.busy);
+        assert!(slot.release(current));
+        assert!(!slot.busy);
+    }
 
     /// A GPU that decodes, or `None` to skip.
     fn decode_gpu() -> Option<Arc<Gpu>> {
