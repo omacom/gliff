@@ -37,6 +37,8 @@ use crate::notify;
 
 pub struct Config {
     pub target: Target,
+    /// A command to run as the session's only app, on its private screen.
+    pub app: Option<String>,
     pub output: Option<String>,
     pub render_node: PathBuf,
     pub low_bandwidth: bool,
@@ -127,6 +129,18 @@ where
     )
     .await?;
     tracing::info!(output = %output.name, output.width, output.height, headless = output.is_headless(), "session output ready");
+    let (app, mut app_polls) = match &cfg.app {
+        Some(command) => {
+            let (app, polls) = report_setup(
+                &mut writer,
+                shutdown.as_mut(),
+                crate::app::App::launch(&instance, &output.name, command),
+            )
+            .await?;
+            (Some(app), Some(polls))
+        }
+        None => (None, None),
+    };
 
     let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
     let codec = Codec::H264;
@@ -209,18 +223,10 @@ where
     )
     .await?;
     input.send(output.logical_extent()).ok();
-    if output.is_headless() {
+    if output.is_headless() && cfg.app.is_none() {
         // Focus follows the pointer, so put it on the new screen right away:
         // otherwise the first launched window lands on the remote's own screen.
-        let InputCmd::SetExtent { width, height } = output.logical_extent() else {
-            unreachable!()
-        };
-        input
-            .send(InputCmd::Motion {
-                x: width as f64 / 2.0,
-                y: height as f64 / 2.0,
-            })
-            .ok();
+        input.send(output.center_pointer()).ok();
     }
 
     let (clip_ev_tx, mut clip_ev_rx) = mpsc::unbounded_channel::<ClipboardEvent>();
@@ -255,6 +261,7 @@ where
         writer,
         video,
         instance,
+        app,
         output: ServedOutput {
             output,
             capturer: Some(capturer),
@@ -292,6 +299,11 @@ where
         cursor_shape_id: 0,
     };
 
+    let app_supported = session
+        .caps
+        .features
+        .iter()
+        .any(|feature| feature == gliff_proto::FEATURE_APP);
     loop {
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
@@ -334,6 +346,35 @@ where
                 ControlFlow::Continue(())
             }
             ev = cap_rx.recv() => session.on_capture(ev)?,
+            poll = next_app_poll(&mut app_polls) => {
+                match poll {
+                    Some(crate::app::Poll::Title(title)) => {
+                        if let Some(app) = &mut session.app {
+                            if app.input == crate::app::AppInput::Waiting {
+                                app.input = crate::app::AppInput::Ready;
+                            }
+                        }
+                        if app_supported {
+                            session.writer.send(ServerMsg::AppTitle { title }, Vec::new());
+                        }
+                        ControlFlow::Continue(())
+                    }
+                    Some(crate::app::Poll::Closed) => {
+                        session.app = None;
+                        if app_supported {
+                            session.writer.send(ServerMsg::AppClosed, Vec::new());
+                            if !session.writer.drain(&mut write_reports, END_NOTICE_TIMEOUT).await {
+                                tracing::warn!("cannot tell the client that the app closed");
+                            }
+                        }
+                        ControlFlow::Break(())
+                    }
+                    None => {
+                        app_polls = None;
+                        ControlFlow::Continue(())
+                    }
+                }
+            }
             report = write_reports.recv() => {
                 let elapsed = report.context("writer task ended")??;
                 // A write that took longer than a frame interval means the
@@ -379,6 +420,16 @@ where
     // Dropping the session ends it in order; see `impl Drop for Session`.
     drop(session);
     Ok(())
+}
+
+/// The app's next title change or close; never, without an app.
+async fn next_app_poll(
+    polls: &mut Option<tokio::sync::mpsc::UnboundedReceiver<crate::app::Poll>>,
+) -> Option<crate::app::Poll> {
+    match polls {
+        Some(polls) => polls.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Read the client's Hello and check its protocol version.
@@ -493,6 +544,9 @@ struct Session {
     writer: Writer,
     video: VideoTier,
     instance: hypr_ipc::Instance,
+    /// Before `output`, so the app's windows close before its screen goes,
+    /// on every exit.
+    app: Option<crate::app::App>,
     output: ServedOutput<SessionOutput, Capturer, Input>,
     /// Encoded size. Equals the output size, except for a mirrored screen
     /// larger than the client's window, or any output larger than the
@@ -635,13 +689,13 @@ impl Session {
                     self.next_refine_at = Instant::now();
                 }
             }
-            ClientMsg::Key { keycode, pressed } => self.inject(InputCmd::Key {
+            ClientMsg::Key { keycode, pressed } => self.user_input(InputCmd::Key {
                 code: keycode,
                 pressed,
             }),
-            ClientMsg::PointerMotion { x, y } => self.inject(InputCmd::Motion { x, y }),
+            ClientMsg::PointerMotion { x, y } => self.user_input(InputCmd::Motion { x, y }),
             ClientMsg::PointerButton { button, pressed } => {
-                self.inject(InputCmd::Button { button, pressed })
+                self.user_input(InputCmd::Button { button, pressed })
             }
             ClientMsg::PointerAxis {
                 axis,
@@ -653,7 +707,7 @@ impl Session {
                     gliff_proto::Axis::Vertical => InAxis::Vertical,
                     gliff_proto::Axis::Horizontal => InAxis::Horizontal,
                 };
-                self.inject(InputCmd::Axis {
+                self.user_input(InputCmd::Axis {
                     axis,
                     value,
                     discrete,
@@ -694,6 +748,23 @@ impl Session {
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    fn user_input(&mut self, cmd: InputCmd) {
+        use crate::app::AppInput;
+        if let Some(app) = &mut self.app {
+            match app.input {
+                AppInput::Waiting => return,
+                AppInput::Ready => {
+                    app.input = AppInput::Active;
+                    if !matches!(cmd, InputCmd::Motion { .. }) {
+                        self.inject(self.output.center_pointer());
+                    }
+                }
+                AppInput::Active => {}
+            }
+        }
+        self.inject(cmd);
     }
 
     /// Forward an input event; a dead input thread ends the session elsewhere.
@@ -1677,6 +1748,16 @@ impl SessionOutput {
         self.headless.is_some()
     }
 
+    fn center_pointer(&self) -> InputCmd {
+        let InputCmd::SetExtent { width, height } = self.logical_extent() else {
+            unreachable!()
+        };
+        InputCmd::Motion {
+            x: width as f64 / 2.0,
+            y: height as f64 / 2.0,
+        }
+    }
+
     /// The logical extent Hyprland exposes to clients and the virtual pointer.
     fn logical_extent(&self) -> InputCmd {
         let s = self.scale.max(0.5);
@@ -1796,11 +1877,21 @@ fn setup_output_with_locks(
     // which is how a session with no signature picks its compositor.
     let locks = locks_dir()?;
     std::fs::create_dir_all(&locks).context("create the headless name locks' directory")?;
-    let (requested, claim) = claim_output_name(&locks, &instance.signature, || {
+    let prefix = if cfg.app.is_some() {
+        "gliff-app"
+    } else {
+        "gliff"
+    };
+    let (requested, claim) = claim_output_name(&locks, &instance.signature, prefix, || {
         instance
             .monitors()
             .map(|mons| mons.into_iter().map(|m| m.name).collect())
     })?;
+    if cfg.app.is_some() {
+        instance
+            .bare_workspace_on(&requested, &requested)
+            .context("set the private screen's default workspace")?;
+    }
     let (wait, timed_out) = match instance.create_headless_output(&requested) {
         Ok(()) => (Duration::from_secs(1), None),
         Err(e) if creation_may_complete(&e) => {
@@ -1860,20 +1951,21 @@ fn setup_output_with_locks(
     Ok(output)
 }
 
-/// The lowest `gliff-N` no screen uses and no other session holds. A session
+/// The lowest free `gliff-N` or `gliff-app-N` for this session type. A session
 /// started alone always gets the same name, so a monitor rule can name the
 /// output, and a desktop that remembers screens by name, such as Omarchy
 /// giving each one its own workspaces, sees the same screen come back rather
-/// than a new one each time. The lock on `<signature>-gliff-N.lock` holds the
+/// than a new one each time. The lock on `<signature>-<name>.lock` holds the
 /// name until the session ends, even one that crashes, so a session whose
 /// request times out can only ever find its own output.
 fn claim_output_name(
     dir: &Path,
     signature: &str,
+    prefix: &str,
     mut monitors: impl FnMut() -> hypr_ipc::Result<Vec<String>>,
 ) -> Result<(String, std::fs::File)> {
     for n in 1..=256 {
-        let name = format!("gliff-{n}");
+        let name = format!("{prefix}-{n}");
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1918,16 +2010,16 @@ fn wait_for_output(
     }
 }
 
-/// Whether `name` is one of gliff's own headless outputs (`gliff-1`, or
-/// `gliff-<pid>` from earlier versions).
+/// Whether `name` is one of gliff's own headless outputs (`gliff-N` or `gliff-app-N`).
 fn is_gliff_headless(name: &str) -> bool {
-    name.strip_prefix("gliff-")
+    name.strip_prefix("gliff-app-")
+        .or_else(|| name.strip_prefix("gliff-"))
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The screen the user is most likely looking at: the focused monitor, else
 /// the leftmost enabled one. Hyprland's internal `FALLBACK` placeholder
-/// (created when no real monitor is attached) and gliff's own `gliff-<n>`
+/// (created when no real monitor is attached) and gliff's own
 /// headless outputs are skipped so `--output auto` creates a dedicated
 /// headless output instead of mirroring a placeholder or another session's
 /// (or a stale reconnecting) private screen.
@@ -2142,18 +2234,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gliff-claim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let none = || Ok(Vec::new());
-        let (first, held) = claim_output_name(&dir, "sig", || Ok(vec!["eDP-1".into()])).unwrap();
+        let (first, held) =
+            claim_output_name(&dir, "sig", "gliff", || Ok(vec!["eDP-1".into()])).unwrap();
         assert_eq!(first, "gliff-1");
         // Held by a session whose output is not up yet.
-        let (second, _second) = claim_output_name(&dir, "sig", none).unwrap();
+        let (second, _second) = claim_output_name(&dir, "sig", "gliff", none).unwrap();
         assert_eq!(second, "gliff-2");
         // Left behind by a session that crashed: in use, though no one holds it.
         drop(held);
         let (third, _third) =
-            claim_output_name(&dir, "sig", || Ok(vec!["gliff-1".into()])).unwrap();
+            claim_output_name(&dir, "sig", "gliff", || Ok(vec!["gliff-1".into()])).unwrap();
         assert_eq!(third, "gliff-3");
         // Free again once both its output and its session are gone.
-        assert_eq!(claim_output_name(&dir, "sig", none).unwrap().0, "gliff-1");
+        assert_eq!(
+            claim_output_name(&dir, "sig", "gliff", none).unwrap().0,
+            "gliff-1"
+        );
         for n in 1..=3 {
             std::fs::remove_file(dir.join(format!("sig-gliff-{n}.lock"))).unwrap();
         }
@@ -2274,6 +2370,7 @@ mod tests {
             scale: 1.0,
             transform: 0,
             focused,
+            active_workspace: None,
             disabled,
             dpms_status: true,
         }
@@ -2288,6 +2385,8 @@ mod tests {
         assert!(main_monitor(&[monitor("eDP-1", 0, true, true)]).is_none());
         assert!(main_monitor(&[monitor("FALLBACK", 0, true, false)]).is_none());
         assert!(main_monitor(&[monitor("gliff-1", 0, true, false)]).is_none());
+        assert!(main_monitor(&[monitor("gliff-app-1", 0, true, false)]).is_none());
+        assert!(!is_gliff_headless("gliff-app-x"));
         assert!(main_monitor(&[
             monitor("FALLBACK", 0, false, false),
             monitor("gliff-1", 0, true, false),
@@ -2388,6 +2487,7 @@ mod tests {
             video: VideoMode::Cpu,
             full_chroma: false,
             capture: CaptureMode::Auto,
+            app: None,
         };
         let caps = ClientCaps {
             max_width: 1920,

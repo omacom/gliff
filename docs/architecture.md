@@ -275,6 +275,28 @@ Every crate with `unsafe` documents the safety requirements at each block.
   already on screen, so a prompt one raises nothing. An `Abort` after data
   still fails, since the paste is truncated.
 
+- **Remote apps.** `gliff-server --app COMMAND` is a headless session
+  around one app. Before creating the `gliff-app-N` output, the server
+  sets a workspace of the same name as its default with no gaps, border
+  or rounding (`Instance::bare_workspace_on`). Once the workspace is
+  active on that output and empty, the compositor starts the command
+  there with the `silent` workspace rule (`exec_on_workspace`). The
+  `fullscreen` and `opaque` rules let the first window cover the entire
+  screen, including the desktop bar. Gliff leaves host focus and the
+  pointer alone until the app has a window and the client sends input. Every 500 ms
+  it lists the windows on that workspace: a title change goes to the
+  client as `AppTitle`, and once a window has existed and none is left
+  (or none opened within 30 s) it sends `AppClosed`, stops encoding, lets
+  the writer flush for at most half a second and ends. Ending the session any
+  other way first closes the app's windows through `close_window`; if
+  none has opened yet, it waits for the first, up to those 30 s, and
+  closes it. Every
+  hyprctl call takes the legacy form first and the Lua one (`eval
+  hl.workspace_rule`, `eval hl.exec_cmd`, `hl.dsp.window.close`) when a
+  Lua config refuses it. The client's `--app` passes the command
+  shell-quoted, since ssh joins its arguments into one remote command
+  line, shows no tabs, remembers nothing and never reconnects by itself.
+
 ## Measurements
 
 On an AMD Radeon RX 7600 (RADV for compute, radeonsi for the codec, Mesa
