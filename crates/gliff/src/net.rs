@@ -5,6 +5,7 @@
 //! The Vulkan objects live entirely on this worker thread; only dmabuf fds
 //! and plain values cross to the GTK thread.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::mpsc::{Sender as StdSender, SyncSender};
@@ -21,7 +22,10 @@ use gliff_proto::{
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
 use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
-use gliff_transport::{spawn_ssh, Framed, SshTarget};
+use gliff_transport::{
+    fallback_ssh_target, on_gliff_port, spawn_ssh, spawn_ssh_with_options, ssh_auth_probe, Framed,
+    Port22, SshAuthInfo, SshStream, SshTarget,
+};
 use gliff_vk::{Decoder, DisplayFrame, Gpu};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver};
@@ -113,6 +117,12 @@ pub enum Status {
     /// The two ends speak different protocol versions, so retrying cannot
     /// help.
     Incompatible(String),
+    /// ssh failed with `Permission denied (publickey)` and this computer has
+    /// no local SSH key yet: offer to create `~/.ssh/id_ed25519` and retry.
+    SshKeyMissing,
+    /// Permanent SSH failure (key rejected, host-key mismatch, or missing
+    /// remote server binary) where automatic retries would only spam errors.
+    SshFatal(String),
     /// The host ended the session on purpose, so it is not reconnected.
     EndedByHost(String),
     Closed,
@@ -121,6 +131,141 @@ pub enum Status {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct Incompatible(String);
+
+/// Public-key authentication failed and this computer has no SSH key yet.
+#[derive(Debug, thiserror::Error)]
+#[error("no SSH key found on this computer")]
+struct SshKeyMissing;
+
+/// Terminal SSH error that should not be automatically retried.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct SshFatal(String);
+
+/// The exit status a POSIX shell gives a command it cannot find.
+const COMMAND_NOT_FOUND: i32 = 127;
+
+#[derive(Debug, PartialEq, Eq)]
+enum SshFailure {
+    KeyMissing,
+    Fatal(String),
+    Retryable(String),
+}
+
+/// The exit status ssh gives its own failures. Any other is the remote
+/// command's.
+const SSH_FAILED: i32 = 255;
+
+fn is_missing_server(stderr: &str, exit_code: Option<i32>) -> bool {
+    exit_code == Some(COMMAND_NOT_FOUND) || {
+        let lower = stderr.to_ascii_lowercase();
+        // cmd.exe, then PowerShell.
+        lower.contains("is not recognized as an internal or external command")
+            || lower.contains("is not recognized as the name of a cmdlet")
+    }
+}
+
+/// Whether the server turned the keys down after one too many, as a server
+/// that also takes passwords does when there is no terminal to type one in.
+fn is_too_many_keys(lower: &str) -> bool {
+    lower.contains("too many authentication failures")
+}
+
+/// Why port 22 led to no gliff server, when port 2222 is worth a try. A Mac
+/// or PC with its system ssh server on answers there, but gliff-osx and
+/// gliff-win listen on 2222. A login that worked counts whatever the shell
+/// said about the missing command, since that depends on its language.
+fn port22_outcome(stderr: &str, exit_code: Option<i32>, first_contact: bool) -> Option<Port22> {
+    let lower = stderr.to_ascii_lowercase();
+    match exit_code? {
+        0 => None,
+        SSH_FAILED if lower.contains("connection refused") => Some(Port22::Refused),
+        SSH_FAILED if lower.contains("permission denied (") || is_too_many_keys(&lower) => {
+            Some(Port22::Denied { first_contact })
+        }
+        SSH_FAILED => None,
+        _ => Some(Port22::NoServer),
+    }
+}
+
+/// Classify a pre-handshake SSH failure (before any `ServerMsg` was decoded
+/// from `gliff-server`). Calls `probe_auth` lazily only on public-key denial.
+fn diagnose_ssh_failure(
+    stderr: &str,
+    exit_code: Option<i32>,
+    host: &str,
+    fallback_tofu_blocked: bool,
+    probe_auth: impl FnOnce() -> SshAuthInfo,
+) -> Option<SshFailure> {
+    let lower = stderr.to_ascii_lowercase();
+    if is_missing_server(stderr, exit_code) {
+        let mut message = "gliff-server is not installed on the remote machine".to_string();
+        if let Some(there) = on_gliff_port(host) {
+            message.push_str(&format!(
+                " (if it runs gliff-win or gliff-osx alongside system SSH, connect to {there})"
+            ));
+        }
+        return Some(SshFailure::Fatal(message));
+    }
+    let too_many_keys = is_too_many_keys(&lower);
+    if lower.contains("permission denied (") || too_many_keys {
+        if lower.contains("publickey") || too_many_keys {
+            let auth = probe_auth();
+            if !auth.has_any_key && auth.uses_default_ed25519 {
+                return Some(SshFailure::KeyMissing);
+            }
+            if too_many_keys {
+                return Some(SshFailure::Fatal(
+                    "SSH keys rejected — approve this computer on the remote machine, or name the right key in ~/.ssh/config if this one has many".into(),
+                ));
+            }
+            return Some(SshFailure::Fatal(
+                "SSH key rejected — approve this computer on the remote machine or add your key to its authorized_keys".into(),
+            ));
+        }
+        return Some(SshFailure::Fatal(
+            "SSH authentication failed (check username and SSH keys)".into(),
+        ));
+    }
+    let key_changed = lower.contains("remote host identification has changed");
+    if key_changed || lower.contains("host key verification failed") {
+        // Connecting there on purpose trusts an unknown key, never a changed one.
+        let there = on_gliff_port(host).filter(|_| fallback_tofu_blocked && !key_changed);
+        if let Some(there) = there {
+            return Some(SshFailure::Fatal(format!(
+                "Host answered on port 2222 with an unknown key — connect as {there} to trust it"
+            )));
+        }
+        return Some(SshFailure::Fatal(
+            "SSH host key verification failed — check ~/.ssh/known_hosts".into(),
+        ));
+    }
+    if lower.contains("connection refused") {
+        return Some(SshFailure::Retryable(
+            "Connection refused (is gliff-server, gliff-win, or gliff-osx running?)".into(),
+        ));
+    }
+    if lower.contains("could not resolve hostname")
+        || lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+    {
+        return Some(SshFailure::Retryable("Could not resolve hostname".into()));
+    }
+    if lower.contains("connection timed out")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+    {
+        return Some(SshFailure::Retryable(
+            "Could not reach host (check IP address and network)".into(),
+        ));
+    }
+    let line = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"))?;
+    Some(SshFailure::Retryable(line.to_owned()))
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -137,8 +282,15 @@ fn server_error(code: u16, message: String) -> anyhow::Error {
 }
 
 fn error_status(e: anyhow::Error) -> Status {
-    e.downcast::<Incompatible>()
-        .map(|Incompatible(message)| Status::Incompatible(message))
+    if e.is::<SshKeyMissing>() {
+        return Status::SshKeyMissing;
+    }
+    e.downcast::<SshFatal>()
+        .map(|SshFatal(message)| Status::SshFatal(message))
+        .or_else(|e| {
+            e.downcast::<Incompatible>()
+                .map(|Incompatible(message)| Status::Incompatible(message))
+        })
         .or_else(|e| {
             e.downcast::<EndedByHost>()
                 .map(|EndedByHost(message)| Status::EndedByHost(message))
@@ -363,29 +515,109 @@ impl Worker {
                     let stream = tokio::net::TcpStream::connect(addr).await?;
                     stream.set_nodelay(true)?;
                     let (rd, wr) = tokio::io::split(stream);
+                    let protocol_started = Rc::new(Cell::new(false));
+                    let mut input = Some(self.input);
                     session(
                         rd,
                         wr,
                         self.video,
                         self.frames,
                         self.status,
-                        self.input,
+                        &mut input,
                         self.keymap,
+                        protocol_started,
                     )
                     .await
                 }
                 Endpoint::Ssh(ref target) => {
-                    let ssh = spawn_ssh(target)?;
-                    session(
-                        ssh.stdout,
-                        ssh.stdin,
-                        self.video,
-                        self.frames,
-                        self.status,
-                        self.input,
-                        self.keymap,
-                    )
-                    .await
+                    let mut input = Some(self.input);
+                    let mut active_target = target.clone();
+                    let mut fallback_tofu_blocked = false;
+                    let mut tried_fallback = false;
+                    let mut accept_new_keys = true;
+
+                    loop {
+                        let SshStream {
+                            mut child,
+                            stdin,
+                            stdout,
+                            stderr,
+                            first_contact,
+                        } = if tried_fallback {
+                            spawn_ssh_with_options(&active_target, accept_new_keys)?
+                        } else {
+                            spawn_ssh(&active_target)?
+                        };
+                        let protocol_started = Rc::new(Cell::new(false));
+                        let result = session(
+                            stdout,
+                            stdin,
+                            self.video,
+                            self.frames.clone(),
+                            self.status.clone(),
+                            &mut input,
+                            self.keymap.clone(),
+                            protocol_started.clone(),
+                        )
+                        .await;
+                        match result {
+                            Ok(()) => return Ok(()),
+                            Err(err) => {
+                                // Once gliff-server has spoken a protocol frame, SSH
+                                // already succeeded; preserve the session/server error.
+                                if protocol_started.get()
+                                    || err.is::<Incompatible>()
+                                    || err.is::<EndedByHost>()
+                                {
+                                    return Err(err);
+                                }
+                                let exited = tokio::time::timeout(
+                                    std::time::Duration::from_secs(1),
+                                    child.wait(),
+                                )
+                                .await;
+                                let exit_code =
+                                    exited.ok().and_then(|r| r.ok()).and_then(|s| s.code());
+                                let stderr_text = stderr.collect().await;
+
+                                // Reactive port-2222 fallback for gliff-win / gliff-osx:
+                                // only probe 2222 after port 22 led to no server.
+                                let port22 = (!tried_fallback)
+                                    .then(|| port22_outcome(&stderr_text, exit_code, first_contact))
+                                    .flatten();
+                                if let Some(port22) = port22 {
+                                    if let Some(fb) = fallback_ssh_target(&active_target, port22) {
+                                        tracing::info!(
+                                            host = %target.host,
+                                            ?port22,
+                                            accept_new_host_keys = fb.accept_new_host_keys,
+                                            "no gliff server on port 22; retrying on port 2222"
+                                        );
+                                        active_target = fb.target;
+                                        accept_new_keys = fb.accept_new_host_keys;
+                                        fallback_tofu_blocked = !fb.accept_new_host_keys;
+                                        tried_fallback = true;
+                                        continue;
+                                    }
+                                }
+
+                                if let Some(failure) = diagnose_ssh_failure(
+                                    &stderr_text,
+                                    exit_code,
+                                    &target.host,
+                                    fallback_tofu_blocked,
+                                    || ssh_auth_probe(&active_target),
+                                ) {
+                                    return match failure {
+                                        SshFailure::KeyMissing => Err(SshKeyMissing.into()),
+                                        SshFailure::Fatal(msg) => Err(SshFatal(msg).into()),
+                                        SshFailure::Retryable(msg) => Err(anyhow::anyhow!(msg)),
+                                    };
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -482,14 +714,16 @@ fn is_legacy_repeat(held_keys: &mut BTreeSet<u32>, keycode: u32, pressed: bool) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session<R, W>(
     rd: R,
     wr: W,
     video: VideoMode,
     frames: SyncSender<Picture>,
     status: StdSender<Status>,
-    mut input: UnboundedReceiver<ToWorker>,
+    input: &mut Option<UnboundedReceiver<ToWorker>>,
     mut keymap: Keymap,
+    protocol_started: Rc<Cell<bool>>,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin + 'static,
@@ -534,7 +768,9 @@ where
     let mut server_locks = false;
     let mut server_client_repeat = false;
     let (mut cfg, pipeline) = loop {
-        match reader.read_msg::<ServerMsg>().await? {
+        let msg = reader.read_msg::<ServerMsg>().await?;
+        protocol_started.set(true);
+        match msg {
             ServerMsg::HelloAck {
                 version,
                 features,
@@ -586,6 +822,7 @@ where
         fps_cap: cfg.fps_cap,
         headless,
     });
+    let mut input = input.take().expect("input receiver available on connect");
     let decode_on = match (&decoder, &gpu) {
         (VideoDecoder::Gpu(_), Some(g)) => g.name.as_str(),
         _ => "cpu",
@@ -1392,15 +1629,20 @@ mod session_tests {
             let (status_tx, status_rx) = std::sync::mpsc::channel();
             let (input_tx, input_rx) = unbounded_channel();
             let (keymap_tx, keymap_rx) = tokio::sync::watch::channel("keymap".to_string());
-            let mut worker = tokio::task::spawn_local(session(
-                crd,
-                cwr,
-                VideoMode::Cpu,
-                frames_tx,
-                status_tx,
-                input_rx,
-                keymap_rx,
-            ));
+            let mut worker = tokio::task::spawn_local(async move {
+                let mut input = Some(input_rx);
+                session(
+                    crd,
+                    cwr,
+                    VideoMode::Cpu,
+                    frames_tx,
+                    status_tx,
+                    &mut input,
+                    keymap_rx,
+                    Rc::new(Cell::new(false)),
+                )
+                .await
+            });
             let server = server(FakeServer {
                 rd: Framed::new(srd),
                 wr: Framed::new(swr),
@@ -1638,6 +1880,185 @@ mod session_tests {
         assert!(matches!(status(ERROR_VERSION), Status::Incompatible(m) if m == "m"));
         assert!(matches!(status(ERROR_ENDED_BY_HOST), Status::EndedByHost(m) if m == "m"));
         assert!(matches!(status(ERROR_SETUP), Status::Error(m) if m == "server error 256: m"));
+        assert!(matches!(
+            error_status(SshKeyMissing.into()),
+            Status::SshKeyMissing
+        ));
+        assert!(matches!(
+            error_status(SshFatal("rejected".into()).into()),
+            Status::SshFatal(m) if m == "rejected"
+        ));
+    }
+
+    #[test]
+    fn port_22_without_a_gliff_server_leads_to_2222() {
+        let outcome = |stderr: &str, code| port22_outcome(stderr, Some(code), false);
+        let refused = "ssh: connect to host mac port 22: Connection refused";
+        assert_eq!(outcome(refused, 255), Some(Port22::Refused));
+        for (missing, code) in [
+            ("zsh:1: command not found: gliff-server", 127),
+            // A Windows machine in Spanish.
+            ("\"gliff-server\" no se reconoce como un comando interno", 1),
+        ] {
+            assert_eq!(outcome(missing, code), Some(Port22::NoServer), "{missing}");
+        }
+        let macos =
+            "Received disconnect from 10.0.0.2 port 22:2: Too many authentication failures\n\
+                     Disconnected from 10.0.0.2 port 22";
+        let denied = "me@mac: Permission denied (publickey,keyboard-interactive).";
+        for text in [macos, denied] {
+            for first_contact in [true, false] {
+                assert_eq!(
+                    port22_outcome(text, Some(255), first_contact),
+                    Some(Port22::Denied { first_contact })
+                );
+            }
+        }
+        // Text the network can have ssh print does not make a first contact.
+        let forged = format!("Warning: Permanently added 'mac' (ED25519)\n{macos}");
+        assert_eq!(
+            outcome(&forged, 255),
+            Some(Port22::Denied {
+                first_contact: false
+            })
+        );
+        for other in [
+            "Host key verification failed.",
+            "ssh: connect to host mac port 22: Connection timed out",
+        ] {
+            assert_eq!(outcome(other, 255), None, "{other}");
+        }
+        assert_eq!(outcome("", 0), None);
+        assert_eq!(port22_outcome(denied, None, false), None);
+        let has_key = || SshAuthInfo {
+            has_any_key: true,
+            uses_default_ed25519: true,
+        };
+        assert!(matches!(
+            diagnose_ssh_failure(macos, Some(255), "mac", false, has_key),
+            Some(SshFailure::Fatal(m)) if m.contains("SSH keys rejected")
+        ));
+    }
+
+    #[test]
+    fn ssh_failure_diagnosis_classifies_common_errors() {
+        let no_key = || SshAuthInfo {
+            has_any_key: false,
+            uses_default_ed25519: true,
+        };
+        let has_key = || SshAuthInfo {
+            has_any_key: true,
+            uses_default_ed25519: true,
+        };
+        let custom_only = || SshAuthInfo {
+            has_any_key: false,
+            uses_default_ed25519: false,
+        };
+        let must_not_probe = || -> SshAuthInfo { panic!("auth probe must be lazy") };
+
+        assert_eq!(
+            diagnose_ssh_failure(
+                "2@192.168.1.75: Permission denied (publickey).",
+                Some(255),
+                "2@192.168.1.75",
+                false,
+                no_key,
+            ),
+            Some(SshFailure::KeyMissing),
+        );
+        // When custom IdentityFile overrides defaults, do not offer creating ~/.ssh/id_ed25519.
+        assert!(matches!(
+            diagnose_ssh_failure(
+                "2@192.168.1.75: Permission denied (publickey).",
+                Some(255),
+                "2@192.168.1.75",
+                false,
+                custom_only,
+            ),
+            Some(SshFailure::Fatal(m)) if m.contains("SSH key rejected")
+        ));
+        assert!(matches!(
+            diagnose_ssh_failure(
+                "2@192.168.1.75: Permission denied (publickey).",
+                Some(255),
+                "2@192.168.1.75",
+                false,
+                has_key,
+            ),
+            Some(SshFailure::Fatal(m)) if m.contains("SSH key rejected")
+        ));
+        assert!(matches!(
+            diagnose_ssh_failure(
+                "ssh: connect to host 192.168.1.75 port 22: Connection refused",
+                Some(255),
+                "2@192.168.1.75",
+                false,
+                must_not_probe,
+            ),
+            Some(SshFailure::Retryable(m)) if m.contains("Connection refused")
+        ));
+        assert!(matches!(
+            diagnose_ssh_failure(
+                "Host key verification failed.",
+                Some(255),
+                "mybox",
+                false,
+                must_not_probe,
+            ),
+            Some(SshFailure::Fatal(m)) if m.contains("known_hosts")
+        ));
+        assert!(matches!(
+            diagnose_ssh_failure(
+                "Host key verification failed.",
+                Some(255),
+                "mybox",
+                true,
+                must_not_probe,
+            ),
+            Some(SshFailure::Fatal(m)) if m.contains("mybox:2222")
+        ));
+        // A key that changed is not one to trust by connecting again.
+        assert!(matches!(
+            diagnose_ssh_failure(
+                "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.",
+                Some(255),
+                "mybox",
+                true,
+                must_not_probe,
+            ),
+            Some(SshFailure::Fatal(m)) if m.contains("known_hosts") && !m.contains("2222")
+        ));
+        assert!(matches!(
+            diagnose_ssh_failure("", Some(127), "mac:2222", false, must_not_probe),
+            Some(SshFailure::Fatal(m)) if !m.contains("2222")
+        ));
+        assert!(matches!(
+            diagnose_ssh_failure("", Some(127), "mac", false, must_not_probe),
+            Some(SshFailure::Fatal(m)) if m.contains("gliff-server is not installed") && m.contains("mac:2222")
+        ));
+        assert!(matches!(
+            diagnose_ssh_failure(
+                "'gliff-server' is not recognized as an internal or external command",
+                Some(1),
+                "winpc",
+                false,
+                must_not_probe,
+            ),
+            Some(SshFailure::Fatal(m)) if m.contains("winpc:2222")
+        ));
+        assert_eq!(
+            diagnose_ssh_failure(
+                "Warning: Permanently added 'host' (ED25519) to the list of known hosts.\n\
+                 kex_exchange_identification: Connection closed by remote host\n",
+                Some(255),
+                "host",
+                false,
+                must_not_probe,
+            ),
+            Some(SshFailure::Retryable(
+                "kex_exchange_identification: Connection closed by remote host".into(),
+            )),
+        );
     }
 
     #[test]
