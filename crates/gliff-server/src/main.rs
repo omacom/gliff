@@ -11,12 +11,15 @@ mod session;
 mod writer;
 
 use std::future::Future;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use rustix::fs::{fstat, FileType};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::unix::pipe;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -129,16 +132,37 @@ fn main() -> Result<()> {
             let (rd, wr) = tokio::io::split(stream);
             serve(rd, wr, cfg).await
         } else {
-            let rd = tokio::io::stdin();
-            let wr = tokio::io::stdout();
-            serve(rd, wr, cfg).await
+            let pipes = async_pipes(std::io::stdin().as_fd(), std::io::stdout().as_fd())
+                .context("open stdin and stdout")?;
+            match pipes {
+                Some((rd, wr)) => serve(rd, wr, cfg).await,
+                None => serve(tokio::io::stdin(), tokio::io::stdout(), cfg).await,
+            }
         }
     });
     drop(local);
-    // The stdin read blocks a thread that cannot be cancelled, so dropping
-    // the runtime would wait until the client closes the pipe.
+    // A stdin that is not a pipe is read on a thread that cannot be
+    // cancelled, so dropping the runtime would wait until it closes.
     rt.shutdown_timeout(Duration::from_millis(100));
     result
+}
+
+/// Stdin and stdout as pipes the runtime polls itself, which is what sshd
+/// gives us. Tokio's own stdin and stdout hand every read and write to a
+/// thread pool. None, with both left untouched, unless both are pipes.
+fn async_pipes(
+    stdin: BorrowedFd,
+    stdout: BorrowedFd,
+) -> std::io::Result<Option<(pipe::Receiver, pipe::Sender)>> {
+    for fd in [stdin, stdout] {
+        if !FileType::from_raw_mode(fstat(fd)?.st_mode).is_fifo() {
+            return Ok(None);
+        }
+    }
+    Ok(Some((
+        pipe::Receiver::from_owned_fd(stdin.try_clone_to_owned()?)?,
+        pipe::Sender::from_owned_fd(stdout.try_clone_to_owned()?)?,
+    )))
 }
 
 async fn serve<R, W>(rd: R, wr: W, cfg: session::Config) -> Result<()>
@@ -193,6 +217,46 @@ fn validate_listen_addresses(addresses: &[std::net::SocketAddr], allow_remote: b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn stdio_pipes_carry_more_than_a_pipe_holds_and_see_the_end() {
+        let (our_in, their_out) = std::io::pipe().unwrap();
+        let (their_in, our_out) = std::io::pipe().unwrap();
+        let (mut rd, mut wr) = async_pipes(our_in.as_fd(), our_out.as_fd())
+            .unwrap()
+            .unwrap();
+        drop((our_in, our_out));
+        // The peer echoes with blocking calls until we close our end.
+        let peer = std::thread::spawn(move || {
+            let (mut from, mut to) = (their_in, their_out);
+            std::io::copy(&mut from, &mut to).unwrap()
+        });
+        let sent: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        let expected = sent.clone();
+        let write = async move { wr.write_all(&sent).await.map(|()| drop(wr)) };
+        let mut got = Vec::new();
+        let (written, read) = tokio::join!(write, rd.read_to_end(&mut got));
+        written.unwrap();
+        read.unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(peer.join().unwrap(), expected.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn a_stdio_that_is_not_all_pipes_is_left_blocking() {
+        use rustix::fs::{fcntl_getfl, OFlags};
+        let (stdin, _peer) = std::io::pipe().unwrap();
+        let stdout = std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        assert!(async_pipes(stdin.as_fd(), stdout.as_fd())
+            .unwrap()
+            .is_none());
+        assert!(!fcntl_getfl(&stdin).unwrap().contains(OFlags::NONBLOCK));
+    }
+
     #[test]
     fn development_listener_requires_loopback_or_explicit_opt_in() {
         for addr in ["0.0.0.0:9000", "[::]:9000", "192.168.1.2:9000"] {
