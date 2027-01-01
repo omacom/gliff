@@ -85,6 +85,10 @@ struct Cli {
     /// the GLIFF_VIDEO environment variable.
     #[arg(long, value_parser = ["gpu", "cpu"])]
     video: Option<String>,
+    /// Scale the remote screen to fill the window height while preserving
+    /// aspect ratio, panning horizontally when it is wider than the window.
+    #[arg(long)]
+    fit_height: bool,
 }
 
 /// Everything the UI shares with its callbacks.
@@ -94,6 +98,15 @@ struct App {
     video: gtk::Widget,
     /// What the picture shows: the latest frame fitted to the window.
     frame: paintable::FramePaintable,
+    fit_height_btn: gtk::ToggleButton,
+    syncing_fit_btn: Cell<bool>,
+    default_fit_mode: Cell<paintable::FitMode>,
+    /// Hardware keycode currently holding `ToggleFitHeight`, so OS key repeat
+    /// does not rapidly toggle FitHeight on and off while held.
+    toggle_fit_height_held: Cell<Option<u32>>,
+    /// Last pointer position inside the video widget, in logical pixels.
+    pointer_pos: Cell<Option<(f64, f64)>>,
+    edge_pan_tick: RefCell<Option<gtk::TickCallbackId>>,
     stats: gtk::Label,
     /// Centred over the picture while the shown session is not streaming:
     /// connecting, reconnecting, an error, or no session at all.
@@ -196,6 +209,10 @@ struct Session {
     resize_scale: Cell<f64>,
     /// The output zoom last asked of the decoder; a new worker starts at 1.
     zoom: Cell<u32>,
+    /// How this session's stream is fitted into the video widget.
+    fit_mode: Cell<paintable::FitMode>,
+    /// Horizontal pan offset in logical pixels when `fit_mode` is `FitHeight`.
+    pan_x: Cell<f64>,
     /// The latest frame and its view, painted when the tab is shown.
     last_frame: RefCell<Option<(gdk::Texture, (u32, u32))>>,
     cursor: RefCell<Option<gdk::Cursor>>,
@@ -230,6 +247,8 @@ impl Session {
             resize_requested: Cell::new((0, 0)),
             resize_scale: Cell::new(0.0),
             zoom: Cell::new(1),
+            fit_mode: Cell::new(paintable::FitMode::Fit),
+            pan_x: Cell::new(0.0),
             last_frame: RefCell::new(None),
             cursor: RefCell::new(None),
             status: RefCell::new(String::new()),
@@ -335,6 +354,11 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     let fullscreen_btn = gtk::ToggleButton::builder()
         .icon_name("view-fullscreen-symbolic")
         .build();
+    let fit_height_btn = gtk::ToggleButton::builder()
+        .icon_name("zoom-fit-best-symbolic")
+        .tooltip_text("Fit to height (Ctrl+Alt+H)")
+        .active(cli.fit_height)
+        .build();
     let stats_btn = gtk::ToggleButton::builder()
         .icon_name("utilities-system-monitor-symbolic")
         .tooltip_text("Show stats")
@@ -355,6 +379,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     header.pack_start(&add_btn);
     header.pack_start(&add_revealer);
     header.pack_end(&fullscreen_btn);
+    header.pack_end(&fit_height_btn);
     header.pack_end(&stats_btn);
 
     let stats = gtk::Label::builder()
@@ -393,7 +418,13 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .content_fit(gtk::ContentFit::Fill)
         .css_classes(["video"])
         .build();
+    let default_fit_mode = if cli.fit_height {
+        paintable::FitMode::FitHeight
+    } else {
+        paintable::FitMode::Fit
+    };
     let frame = paintable::FramePaintable::default();
+    frame.set_viewport(default_fit_mode, 0.0);
     picture.set_paintable(Some(&frame));
     let video: gtk::Widget = picture.clone().upcast();
 
@@ -426,6 +457,12 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         window: window.clone(),
         video: video.clone(),
         frame,
+        fit_height_btn: fit_height_btn.clone(),
+        syncing_fit_btn: Cell::new(false),
+        default_fit_mode: Cell::new(default_fit_mode),
+        toggle_fit_height_held: Cell::new(None),
+        pointer_pos: Cell::new(None),
+        edge_pan_tick: RefCell::new(None),
         stats: stats.clone(),
         status: status.clone(),
         hint,
@@ -471,6 +508,22 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
             } else {
                 window.unfullscreen();
             }
+        });
+    }
+
+    // Fit-to-height toggle.
+    {
+        let ui = ui.clone();
+        fit_height_btn.connect_toggled(move |b| {
+            if ui.syncing_fit_btn.get() {
+                return;
+            }
+            let mode = if b.is_active() {
+                paintable::FitMode::FitHeight
+            } else {
+                paintable::FitMode::Fit
+            };
+            set_fit_mode(&ui, mode);
         });
     }
 
@@ -1134,6 +1187,7 @@ fn select_tab(ui: &Rc<App>, name: &str) {
 /// Connect to `endpoint` in a new session and show it.
 fn open_session(ui: &Rc<App>, endpoint: Endpoint) {
     let s = Rc::new(Session::new(endpoint));
+    s.fit_mode.set(ui.default_fit_mode.get());
     ui.sessions.borrow_mut().push(s.clone());
     start_session(ui.clone(), s.clone());
     show_session(ui, &s);
@@ -1154,6 +1208,10 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     ui.window.set_title(Some(&window_title(&s.endpoint)));
     show_status(ui, &s.status.borrow());
     ui.stats.set_text(&s.stats.borrow());
+    let mode = s.fit_mode.get();
+    let pan_x = clamp_session_pan(ui, s);
+    ui.frame.set_viewport(mode, pan_x);
+    sync_fit_button(ui, mode);
     match &*s.last_frame.borrow() {
         Some((texture, view)) => ui.frame.set_frame(texture.clone(), device_scale(ui), *view),
         None => ui.frame.clear(),
@@ -1165,16 +1223,21 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     request_zoom(ui);
     refresh_tabs(ui);
     sync_capture(ui);
+    sync_edge_pan(ui);
 }
 
 /// Show no session: a black screen, as on a fresh window.
 fn show_nothing(ui: &Rc<App>) {
+    stop_edge_pan(ui);
     release_pressed_keys(ui);
     let previous = ui.active.take();
     revoke_local_offer(previous.as_ref(), ui.cli.no_clipboard);
     ui.window.set_title(Some("Gliff"));
     show_status(ui, "Not connected");
     ui.stats.set_text("");
+    let mode = ui.default_fit_mode.get();
+    ui.frame.set_viewport(mode, 0.0);
+    sync_fit_button(ui, mode);
     ui.frame.clear();
     ui.video.set_cursor(None);
     refresh_tabs(ui);
@@ -1395,6 +1458,7 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
     ui.transfers.clear_connection(s.conn.get());
     set_stats(ui, s, "");
     if is_active(ui, s) {
+        stop_edge_pan(ui);
         ui.frame.clear();
         ui.video.set_cursor(None);
     }
@@ -1541,11 +1605,26 @@ fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u
                     // pointer never maps against a picture that is not on
                     // screen (a newer config, or a failed import).
                     s.stream_size.set(p.stream);
-                    s.stream_view.set(p.view);
+                    let prev_view = s.stream_view.replace(p.view);
                     s.stream_scale.set((p.scale_milli.max(1) as f32) / 1000.0);
+                    let mode = s.fit_mode.get();
+                    if mode == paintable::FitMode::FitHeight {
+                        let device = device_scale(&ui);
+                        let (aw, ah) = (ui.video.width() as f64, ui.video.height() as f64);
+                        if prev_view == (0, 0) {
+                            s.pan_x
+                                .set(paintable::initial_pan_x(p.view, device, aw, ah, None));
+                        } else if prev_view != p.view {
+                            clamp_session_pan(&ui, &s);
+                        }
+                    }
                     if is_active(&ui, &s) {
                         ui.frame
                             .set_frame(texture.clone(), device_scale(&ui), p.view);
+                        ui.frame.set_viewport(mode, s.pan_x.get());
+                        if prev_view != p.view {
+                            sync_edge_pan(&ui);
+                        }
                     }
                     *s.last_frame.borrow_mut() = Some((texture, p.view));
                 }
@@ -1841,10 +1920,7 @@ fn has_visible_shape(argb: &[u8]) -> bool {
     opaque && !uniform
 }
 
-/// Map a widget-space point to the remote output's logical coordinates:
-/// invert the frame layout to view pixels, scale to physical stream pixels
-/// (a reduced-resolution stream is stretched to the view box), then divide
-/// by the remote scale, which is what the virtual pointer expects.
+/// Map a widget-space point to the remote output's logical coordinates.
 fn to_remote(ui: &App, x: f64, y: f64) -> (f64, f64) {
     let Some(s) = active(ui) else {
         return (0.0, 0.0);
@@ -1856,15 +1932,323 @@ fn to_remote(ui: &App, x: f64, y: f64) -> (f64, f64) {
     }
     let device = device_scale(ui);
     let (aw, ah) = (ui.video.width() as f64, ui.video.height() as f64);
-    let Some(l) = paintable::layout((vw, vh), device, aw, ah) else {
+    let Some(l) =
+        paintable::layout_with_mode((vw, vh), device, aw, ah, s.fit_mode.get(), s.pan_x.get())
+    else {
         return (0.0, 0.0);
     };
-    let vx = (x - l.x) / l.factor * device;
-    let vy = (y - l.y) / l.factor * device;
-    let px = (vx * rw as f64 / vw as f64).clamp(0.0, rw as f64);
-    let py = (vy * rh as f64 / vh as f64).clamp(0.0, rh as f64);
-    let scale = s.stream_scale.get().max(0.01) as f64;
-    (px / scale, py / scale)
+    l.to_remote((rw, rh), (vw, vh), device, s.stream_scale.get(), (x, y))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewportAction {
+    ToggleFitHeight,
+    PanLeft,
+    PanRight,
+    PanStart,
+    PanEnd,
+}
+
+const CTRL_ALT: gdk::ModifierType =
+    gdk::ModifierType::CONTROL_MASK.union(gdk::ModifierType::ALT_MASK);
+
+fn viewport_shortcut(
+    keyval: gdk::Key,
+    state: gdk::ModifierType,
+    unshifted: Option<gdk::Key>,
+) -> Option<ViewportAction> {
+    if (state & CHORD_MODS) != CTRL_ALT {
+        return None;
+    }
+    let matches = |k: gdk::Key| same_key(keyval, k) || unshifted.is_some_and(|b| same_key(b, k));
+    if matches(gdk::Key::h) {
+        Some(ViewportAction::ToggleFitHeight)
+    } else if matches(gdk::Key::Left) {
+        Some(ViewportAction::PanLeft)
+    } else if matches(gdk::Key::Right) {
+        Some(ViewportAction::PanRight)
+    } else if matches(gdk::Key::Home) {
+        Some(ViewportAction::PanStart)
+    } else if matches(gdk::Key::End) {
+        Some(ViewportAction::PanEnd)
+    } else {
+        None
+    }
+}
+
+fn dispatch_viewport_shortcut(ui: &Rc<App>, action: ViewportAction, keycode: u32) -> bool {
+    if action == ViewportAction::ToggleFitHeight
+        && !latch_toggle_fit_height(&ui.toggle_fit_height_held, keycode)
+    {
+        return true;
+    }
+    handle_viewport_action(ui, action)
+}
+
+fn latch_toggle_fit_height(held: &Cell<Option<u32>>, keycode: u32) -> bool {
+    if held.get() == Some(keycode) {
+        return false;
+    }
+    held.set(Some(keycode));
+    true
+}
+
+fn release_toggle_fit_height(held: &Cell<Option<u32>>, keycode: u32) {
+    if held.get() == Some(keycode) {
+        held.set(None);
+    }
+}
+
+fn clear_toggle_fit_height(held: &Cell<Option<u32>>) {
+    held.set(None);
+}
+
+fn is_manual_pan_scroll(state: gdk::ModifierType) -> bool {
+    let mods = state & CHORD_MODS;
+    mods == gdk::ModifierType::SHIFT_MASK || mods == CTRL_ALT
+}
+
+fn sync_fit_button(ui: &App, mode: paintable::FitMode) {
+    let want = mode == paintable::FitMode::FitHeight;
+    if ui.fit_height_btn.is_active() != want {
+        ui.syncing_fit_btn.set(true);
+        ui.fit_height_btn.set_active(want);
+        ui.syncing_fit_btn.set(false);
+    }
+}
+
+fn session_view(s: &Session) -> (u32, u32) {
+    let view = s.stream_view.get();
+    if view == (0, 0) {
+        s.server_view.get()
+    } else {
+        view
+    }
+}
+
+fn clamp_session_pan(ui: &App, s: &Session) -> f64 {
+    let mode = s.fit_mode.get();
+    if mode != paintable::FitMode::FitHeight {
+        s.pan_x.set(0.0);
+        return 0.0;
+    }
+    let (aw, ah) = (ui.video.width() as f64, ui.video.height() as f64);
+    let view = session_view(s);
+    let clamped = paintable::layout_with_mode(view, device_scale(ui), aw, ah, mode, s.pan_x.get())
+        .map_or(0.0, |l| paintable::clamp_pan_x(s.pan_x.get(), l.width, aw));
+    s.pan_x.set(clamped);
+    clamped
+}
+
+fn clamp_active_pan(ui: &App) {
+    let Some(s) = active(ui) else {
+        return;
+    };
+    let mode = s.fit_mode.get();
+    if mode != paintable::FitMode::FitHeight {
+        return;
+    }
+    let before = s.pan_x.get();
+    let after = clamp_session_pan(ui, &s);
+    if (after - before).abs() > f64::EPSILON {
+        ui.frame.set_viewport(mode, after);
+    }
+}
+
+fn set_fit_mode(ui: &Rc<App>, mode: paintable::FitMode) {
+    let Some(s) = active(ui) else {
+        ui.default_fit_mode.set(mode);
+        ui.frame.set_viewport(mode, 0.0);
+        sync_fit_button(ui, mode);
+        return;
+    };
+    if s.fit_mode.get() == mode {
+        sync_fit_button(ui, mode);
+        return;
+    }
+    s.fit_mode.set(mode);
+    let pan_x = match mode {
+        paintable::FitMode::Fit => 0.0,
+        paintable::FitMode::FitHeight => {
+            let (aw, ah) = (ui.video.width() as f64, ui.video.height() as f64);
+            paintable::initial_pan_x(
+                session_view(&s),
+                device_scale(ui),
+                aw,
+                ah,
+                ui.pointer_pos.get().map(|(x, _)| x),
+            )
+        }
+    };
+    s.pan_x.set(pan_x);
+    ui.frame.set_viewport(mode, pan_x);
+    sync_fit_button(ui, mode);
+    request_zoom(ui);
+    sync_edge_pan(ui);
+    if let Some((px, py)) = ui.pointer_pos.get() {
+        let (rx, ry) = to_remote(ui, px, py);
+        send(ui, ClientMsg::PointerMotion { x: rx, y: ry });
+    }
+    match mode {
+        paintable::FitMode::Fit => show_hint(ui, "Fit to window"),
+        paintable::FitMode::FitHeight => show_hint(
+            ui,
+            "Fit to height — pan at edges, Shift+scroll, or Ctrl+Alt+←/→",
+        ),
+    }
+}
+
+fn active_pan_context(ui: &App) -> Option<(Rc<Session>, paintable::FitMode, f64, f64)> {
+    let s = active(ui)?;
+    let mode = s.fit_mode.get();
+    if mode != paintable::FitMode::FitHeight {
+        return None;
+    }
+    let (aw, ah) = (ui.video.width() as f64, ui.video.height() as f64);
+    let l = paintable::layout_with_mode(
+        s.stream_view.get(),
+        device_scale(ui),
+        aw,
+        ah,
+        mode,
+        s.pan_x.get(),
+    )?;
+    if l.max_pan_x(aw) <= 0.0 {
+        return None;
+    }
+    Some((s, mode, aw, l.width))
+}
+
+fn apply_pan(ui: &App, s: &Session, mode: paintable::FitMode, pan_x: f64) {
+    if (pan_x - s.pan_x.get()).abs() <= f64::EPSILON {
+        return;
+    }
+    s.pan_x.set(pan_x);
+    ui.frame.set_viewport(mode, pan_x);
+    if let Some((px, py)) = ui.pointer_pos.get() {
+        let (rx, ry) = to_remote(ui, px, py);
+        send(ui, ClientMsg::PointerMotion { x: rx, y: ry });
+    }
+}
+
+fn pan_active_by(ui: &App, delta: f64) -> bool {
+    let Some((s, mode, aw, frame_width)) = active_pan_context(ui) else {
+        return false;
+    };
+    let next = paintable::clamp_pan_x(s.pan_x.get() + delta, frame_width, aw);
+    apply_pan(ui, &s, mode, next);
+    true
+}
+
+fn pan_active_to(ui: &App, target: f64) -> bool {
+    let Some((s, mode, aw, frame_width)) = active_pan_context(ui) else {
+        return false;
+    };
+    let next = paintable::clamp_pan_x(target, frame_width, aw);
+    apply_pan(ui, &s, mode, next);
+    true
+}
+
+fn handle_viewport_action(ui: &Rc<App>, action: ViewportAction) -> bool {
+    match action {
+        ViewportAction::ToggleFitHeight => {
+            let current = active(ui).map_or(ui.default_fit_mode.get(), |s| s.fit_mode.get());
+            let next = match current {
+                paintable::FitMode::Fit => paintable::FitMode::FitHeight,
+                paintable::FitMode::FitHeight => paintable::FitMode::Fit,
+            };
+            set_fit_mode(ui, next);
+            true
+        }
+        ViewportAction::PanLeft => {
+            let step = paintable::keyboard_pan_step(ui.video.width() as f64);
+            pan_active_by(ui, -step)
+        }
+        ViewportAction::PanRight => {
+            let step = paintable::keyboard_pan_step(ui.video.width() as f64);
+            pan_active_by(ui, step)
+        }
+        ViewportAction::PanStart => pan_active_to(ui, 0.0),
+        ViewportAction::PanEnd => pan_active_to(ui, f64::INFINITY),
+    }
+}
+
+fn can_edge_pan_now(ui: &App) -> Option<(Rc<Session>, f64, f64, f64, f64)> {
+    let s = active(ui)?;
+    if !s.connected.get() || s.fit_mode.get() != paintable::FitMode::FitHeight {
+        return None;
+    }
+    let (px, py) = ui.pointer_pos.get()?;
+    let (aw, ah) = (ui.video.width() as f64, ui.video.height() as f64);
+    let l = paintable::layout_with_mode(
+        s.stream_view.get(),
+        device_scale(ui),
+        aw,
+        ah,
+        paintable::FitMode::FitHeight,
+        s.pan_x.get(),
+    )?;
+    let max_pan = l.max_pan_x(aw);
+    if max_pan <= 0.0 {
+        return None;
+    }
+    let vel = paintable::edge_pan_velocity(px, aw);
+    if vel == 0.0 {
+        return None;
+    }
+    let cur = paintable::clamp_pan_x(s.pan_x.get(), l.width, aw);
+    if (vel < 0.0 && cur <= 0.0) || (vel > 0.0 && cur >= max_pan) {
+        return None;
+    }
+    Some((s, px, py, l.width, vel))
+}
+
+fn stop_edge_pan(ui: &App) {
+    if let Some(id) = ui.edge_pan_tick.borrow_mut().take() {
+        id.remove();
+    }
+}
+
+fn sync_edge_pan(ui: &Rc<App>) {
+    if can_edge_pan_now(ui).is_none() {
+        stop_edge_pan(ui);
+        return;
+    }
+    if ui.edge_pan_tick.borrow().is_some() {
+        return;
+    }
+    let weak = Rc::downgrade(ui);
+    let last = Cell::new(None::<i64>);
+    let id = ui.video.add_tick_callback(move |video, clock| {
+        let Some(ui) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let now = clock.frame_time();
+        let dt = last
+            .replace(Some(now))
+            .map_or(0.0, |t| (now - t) as f64 / 1e6);
+        let Some((s, px, py, frame_width, vel)) = can_edge_pan_now(&ui) else {
+            ui.edge_pan_tick.borrow_mut().take();
+            return glib::ControlFlow::Break;
+        };
+        if dt > 0.0 {
+            let aw = video.width() as f64;
+            let next = paintable::step_pan_x(s.pan_x.get(), vel, dt, frame_width, aw);
+            if (next - s.pan_x.get()).abs() > f64::EPSILON {
+                s.pan_x.set(next);
+                ui.frame.set_viewport(paintable::FitMode::FitHeight, next);
+                let (rx, ry) = to_remote(&ui, px, py);
+                send(&ui, ClientMsg::PointerMotion { x: rx, y: ry });
+            }
+            let max_pan = paintable::max_pan_x(frame_width, aw);
+            if (vel < 0.0 && next <= 0.0) || (vel > 0.0 && next >= max_pan) {
+                ui.edge_pan_tick.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+    ui.edge_pan_tick.replace(Some(id));
 }
 
 fn send(ui: &App, msg: ClientMsg) {
@@ -2142,6 +2526,26 @@ fn scroll_delta(delta: f64, surface: bool) -> (f64, Option<i32>) {
     }
 }
 
+fn unshifted_key(
+    controller: &gtk::EventControllerKey,
+    window: &adw::ApplicationWindow,
+    keycode: u32,
+    state: gdk::ModifierType,
+) -> Option<gdk::Key> {
+    let group = controller
+        .current_event()
+        .and_then(|event| {
+            event
+                .downcast_ref::<gdk::KeyEvent>()
+                .map(|key| key.layout())
+        })
+        .unwrap_or(0) as i32;
+    let base_state = state & !(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::LOCK_MASK);
+    gtk::prelude::WidgetExt::display(window)
+        .translate_key(keycode, base_state, group)
+        .map(|(base, _, _, _)| base)
+}
+
 fn install_input_handlers(
     ui: &Rc<App>,
     video: &gtk::Widget,
@@ -2163,22 +2567,16 @@ fn install_input_handlers(
         let hotkey = hotkey.clone();
         let last_tap = last_tap.clone();
         key.connect_key_pressed(move |controller, keyval, keycode, state| {
-            let group = controller
-                .current_event()
-                .and_then(|event| {
-                    event
-                        .downcast_ref::<gdk::KeyEvent>()
-                        .map(|key| key.layout())
-                })
-                .unwrap_or(0) as i32;
-            let base_state =
-                state & !(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::LOCK_MASK);
-            let unshifted = gtk::prelude::WidgetExt::display(&window)
-                .translate_key(keycode, base_state, group)
-                .map(|(base, _, _, _)| base);
+            let unshifted = unshifted_key(controller, &window, keycode, state);
             if hotkey.matches(keyval, state, unshifted, &last_tap) {
                 release_pressed_keys(&ui);
                 release_capture(&ui, &window);
+                return glib::Propagation::Stop;
+            }
+            if viewport_shortcut(keyval, state, unshifted)
+                .is_some_and(|action| dispatch_viewport_shortcut(&ui, action, keycode))
+            {
+                release_pressed_keys(&ui);
                 return glib::Propagation::Stop;
             }
             let code = keycode.saturating_sub(8);
@@ -2198,6 +2596,7 @@ fn install_input_handlers(
     {
         let ui = ui.clone();
         key.connect_key_released(move |_, _keyval, keycode, _state| {
+            release_toggle_fit_height(&ui.toggle_fit_height_held, keycode);
             let code = keycode.saturating_sub(8);
             tracing::debug!(code, "key released");
             if track_key(&ui, code, false) {
@@ -2213,6 +2612,33 @@ fn install_input_handlers(
     }
     video.add_controller(key);
 
+    // Local viewport shortcuts when the video does not hold keyboard focus
+    // (for example after releasing shortcuts or while hovering the header bar).
+    let window_keys = gtk::EventControllerKey::new();
+    {
+        let ui = ui.clone();
+        let window = window.clone();
+        window_keys.connect_key_pressed(move |controller, keyval, keycode, state| {
+            if address_bar_in_use(&window, &ui.entry) {
+                return glib::Propagation::Proceed;
+            }
+            let unshifted = unshifted_key(controller, &window, keycode, state);
+            if viewport_shortcut(keyval, state, unshifted)
+                .is_some_and(|action| dispatch_viewport_shortcut(&ui, action, keycode))
+            {
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let ui = ui.clone();
+        window_keys.connect_key_released(move |_, _keyval, keycode, _state| {
+            release_toggle_fit_height(&ui.toggle_fit_height_held, keycode);
+        });
+    }
+    window.add_controller(window_keys);
+
     // Pointer motion, and the capture itself: the remote gets the keyboard
     // only while the pointer is over the picture, so the header bar and
     // anything else outside it stay local.
@@ -2220,14 +2646,18 @@ fn install_input_handlers(
     {
         let ui = ui.clone();
         motion.connect_motion(move |_, x, y| {
+            ui.pointer_pos.set(Some((x, y)));
             let (rx, ry) = to_remote(&ui, x, y);
             send(&ui, ClientMsg::PointerMotion { x: rx, y: ry });
+            sync_edge_pan(&ui);
         });
     }
     {
         let ui = ui.clone();
         let video = video.clone();
-        motion.connect_enter(move |_, _, _| {
+        motion.connect_enter(move |_, x, y| {
+            ui.pointer_pos.set(Some((x, y)));
+            sync_edge_pan(&ui);
             if active(&ui).is_some()
                 && !ui.released.get()
                 && !address_bar_in_use(&ui.window, &ui.entry)
@@ -2240,6 +2670,8 @@ fn install_input_handlers(
         let ui = ui.clone();
         let window = window.clone();
         motion.connect_leave(move |_| {
+            ui.pointer_pos.set(None);
+            stop_edge_pan(&ui);
             // A deliberate release lasts only as long as the pointer rests on
             // the picture; leaving and coming back captures again.
             ui.released.set(false);
@@ -2297,6 +2729,13 @@ fn install_input_handlers(
         let ui = ui.clone();
         scroll.connect_scroll(move |controller, dx, dy| {
             let surface = controller.unit() == gdk::ScrollUnit::Surface;
+            if is_manual_pan_scroll(controller.current_event_state()) {
+                let delta =
+                    paintable::manual_pan_scroll_delta(dx, dy, surface, ui.video.width() as f64);
+                if pan_active_by(&ui, delta) {
+                    return glib::Propagation::Stop;
+                }
+            }
             if dy != 0.0 {
                 send(
                     &ui,
@@ -2324,7 +2763,12 @@ fn install_input_handlers(
     }
     {
         let ui = ui.clone();
-        scroll.connect_scroll_end(move |_| {
+        scroll.connect_scroll_end(move |controller| {
+            if is_manual_pan_scroll(controller.current_event_state())
+                && active_pan_context(&ui).is_some()
+            {
+                return;
+            }
             for axis in [Axis::Vertical, Axis::Horizontal] {
                 send(
                     &ui,
@@ -2376,6 +2820,14 @@ fn install_input_handlers(
         });
     }
     video.add_controller(focus);
+    {
+        let ui = ui.clone();
+        window.connect_is_active_notify(move |w| {
+            if !w.is_active() {
+                clear_toggle_fit_height(&ui.toggle_fit_height_held);
+            }
+        });
+    }
 }
 
 /// In fullscreen the header leaves the layout, so the picture gets the whole
@@ -2482,6 +2934,7 @@ fn install_resize_handler(ui: &Rc<App>) {
     glib::timeout_add_local(Duration::from_millis(100), move || {
         let scale = device_scale(&ui);
         ui.frame.set_scale(scale);
+        clamp_active_pan(&ui);
         request_zoom(&ui);
         let (w, h) = (
             ui.video.width() as f64 * scale,
@@ -2518,7 +2971,8 @@ fn request_zoom(ui: &App) {
     }
     let device = device_scale(ui);
     let (aw, ah) = (ui.video.width() as f64, ui.video.height() as f64);
-    let want = paintable::layout(view, device, aw, ah).map_or(1, |l| l.zoom());
+    let want = paintable::layout_with_mode(view, device, aw, ah, s.fit_mode.get(), s.pan_x.get())
+        .map_or(1, |l| l.zoom());
     if want == s.zoom.get() {
         return;
     }
@@ -3020,6 +3474,98 @@ mod tests {
         assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // first tap forwarded
         assert!(hk.matches(gdk::Key::Escape, none, None, &lt)); // quick second releases
         assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // counter reset
+    }
+
+    #[test]
+    fn viewport_shortcuts_match_ctrl_alt_chords_only() {
+        let ctrl_alt = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+        let lock = gdk::ModifierType::LOCK_MASK;
+        assert_eq!(
+            viewport_shortcut(gdk::Key::h, ctrl_alt, None),
+            Some(ViewportAction::ToggleFitHeight)
+        );
+        assert_eq!(
+            viewport_shortcut(gdk::Key::H, ctrl_alt | lock, None),
+            Some(ViewportAction::ToggleFitHeight)
+        );
+        assert_eq!(
+            viewport_shortcut(gdk::Key::Left, ctrl_alt, None),
+            Some(ViewportAction::PanLeft)
+        );
+        assert_eq!(
+            viewport_shortcut(gdk::Key::Right, ctrl_alt, None),
+            Some(ViewportAction::PanRight)
+        );
+        assert_eq!(
+            viewport_shortcut(gdk::Key::Home, ctrl_alt, None),
+            Some(ViewportAction::PanStart)
+        );
+        assert_eq!(
+            viewport_shortcut(gdk::Key::End, ctrl_alt, None),
+            Some(ViewportAction::PanEnd)
+        );
+
+        assert_eq!(
+            viewport_shortcut(gdk::Key::h, gdk::ModifierType::empty(), None),
+            None
+        );
+        assert_eq!(
+            viewport_shortcut(gdk::Key::h, gdk::ModifierType::CONTROL_MASK, None),
+            None
+        );
+        assert_eq!(
+            viewport_shortcut(gdk::Key::h, gdk::ModifierType::ALT_MASK, None),
+            None
+        );
+        assert_eq!(
+            viewport_shortcut(gdk::Key::h, ctrl_alt | gdk::ModifierType::SHIFT_MASK, None),
+            None
+        );
+        assert_eq!(
+            viewport_shortcut(gdk::Key::h, ctrl_alt | gdk::ModifierType::SUPER_MASK, None),
+            None
+        );
+    }
+
+    #[test]
+    fn toggle_fit_height_latch_ignores_repeats_until_release() {
+        let held = Cell::new(None);
+        assert!(latch_toggle_fit_height(&held, 43));
+        assert!(!latch_toggle_fit_height(&held, 43));
+        assert!(!latch_toggle_fit_height(&held, 43));
+        release_toggle_fit_height(&held, 99);
+        assert!(!latch_toggle_fit_height(&held, 43));
+        release_toggle_fit_height(&held, 43);
+        assert!(latch_toggle_fit_height(&held, 43));
+    }
+
+    #[test]
+    fn toggle_fit_height_latch_clears_on_focus_loss() {
+        let held = Cell::new(None);
+        assert!(latch_toggle_fit_height(&held, 43));
+        assert!(!latch_toggle_fit_height(&held, 43));
+        clear_toggle_fit_height(&held);
+        assert!(latch_toggle_fit_height(&held, 43));
+    }
+
+    #[test]
+    fn manual_pan_scroll_modifiers_match_shift_and_ctrl_alt_only() {
+        let shift = gdk::ModifierType::SHIFT_MASK;
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        let alt = gdk::ModifierType::ALT_MASK;
+        let super_key = gdk::ModifierType::SUPER_MASK;
+        let lock = gdk::ModifierType::LOCK_MASK;
+
+        assert!(is_manual_pan_scroll(shift));
+        assert!(is_manual_pan_scroll(shift | lock));
+        assert!(is_manual_pan_scroll(ctrl | alt));
+        assert!(is_manual_pan_scroll(ctrl | alt | lock));
+        assert!(!is_manual_pan_scroll(gdk::ModifierType::empty()));
+        assert!(!is_manual_pan_scroll(ctrl));
+        assert!(!is_manual_pan_scroll(alt));
+        assert!(!is_manual_pan_scroll(super_key));
+        assert!(!is_manual_pan_scroll(ctrl | shift));
+        assert!(!is_manual_pan_scroll(ctrl | alt | shift));
     }
 }
 
