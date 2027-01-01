@@ -10,12 +10,13 @@ if ! command -v cargo >/dev/null 2>&1 && [ -d "$HOME/.cargo/bin" ]; then
 fi
 
 # A full build installs what it needs and is missing: Rust, the C toolchain
-# for the vendored OpenH264, pkg-config, and the headers of the libraries
-# gliff links against (Arch ships them with the libraries). Everything present
-# means nothing to do, which is always the case under makepkg. A build with
-# arguments, such as -p for one crate, only runs cargo.
+# for the vendored OpenH264, CMake for the vendored Opus, pkg-config, and the
+# headers of the libraries gliff links against (Arch ships them with the
+# libraries). Everything present means nothing to do, which is always the case
+# under makepkg. A build with arguments, such as -p for one crate, only runs
+# cargo.
 if [ $# -eq 0 ] && command -v pacman >/dev/null 2>&1; then
-  need="gcc pkgconf gtk4>=4.14 libadwaita>=1.5 libva>=2.20 libdrm libxkbcommon wayland dbus vulkan-icd-loader"
+  need="gcc cmake pkgconf gtk4>=4.14 libadwaita>=1.5 libva>=2.20 libdrm libxkbcommon wayland dbus alsa-lib vulkan-icd-loader"
   if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
     need="rust $need"
   fi
