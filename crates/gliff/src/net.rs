@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender as StdSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -593,6 +594,7 @@ enum DecodeCmd {
     },
     Zoom(u32),
     IdleDrain,
+    Stop,
 }
 
 enum DecodeResult {
@@ -605,11 +607,54 @@ enum DecodeResult {
     RequestKeyframe,
 }
 
+/// Owns the decode thread for one session. Dropping it stops the thread and
+/// waits for the decode in progress: the client unloads the GPU drivers when
+/// it exits, which must not happen under a running decode.
+struct DecodeThread {
+    cmds: std::sync::mpsc::Sender<DecodeCmd>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DecodeThread {
+    fn spawn(
+        gpu: Option<Arc<Gpu>>,
+        frames: LatestPicture,
+        results: UnboundedSender<DecodeResult>,
+    ) -> std::io::Result<Self> {
+        let (cmds, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("gliff-decode".into())
+            .spawn(move || decode_worker(gpu, rx, &stopped, frames, results))?;
+        Ok(Self {
+            cmds,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for DecodeThread {
+    fn drop(&mut self) {
+        // The flag skips the frames still queued. The command wakes an idle
+        // thread, since the input task holds a sender of its own and the
+        // channel may stay open.
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.cmds.send(DecodeCmd::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Dedicated decode thread: owns the VA-API / Vulkan / OpenH264 decoder so
 /// the async socket loop never stalls behind GPU or CPU decode.
 fn decode_worker(
     gpu: Option<Arc<Gpu>>,
     cmds: std::sync::mpsc::Receiver<DecodeCmd>,
+    stop: &AtomicBool,
     frames: LatestPicture,
     results: UnboundedSender<DecodeResult>,
 ) {
@@ -622,7 +667,11 @@ fn decode_worker(
     let mut logged_first = false;
 
     while let Ok(cmd) = cmds.recv() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         match cmd {
+            DecodeCmd::Stop => return,
             DecodeCmd::Configure {
                 cfg: next,
                 pipeline,
@@ -926,12 +975,9 @@ where
         }
     };
 
-    let (decode_tx, decode_rx) = std::sync::mpsc::channel::<DecodeCmd>();
     let (decode_res_tx, mut decode_res_rx) = unbounded_channel::<DecodeResult>();
-    std::thread::Builder::new()
-        .name("gliff-decode".into())
-        .spawn(move || decode_worker(gpu, decode_rx, frames, decode_res_tx))
-        .context("spawn decode thread")?;
+    let decode = DecodeThread::spawn(gpu, frames, decode_res_tx).context("spawn decode thread")?;
+    let decode_tx = decode.cmds.clone();
 
     let (cfg_tx, cfg_rx) = tokio::sync::oneshot::channel();
     decode_tx
@@ -1656,6 +1702,49 @@ mod session_tests {
             };
             ended.unwrap()
         })
+    }
+
+    /// Quitting cancels the session and then unloads the GPU drivers, so no
+    /// decode thread may outlive the cancelled session.
+    #[test]
+    fn a_cancelled_session_ends_its_decode_thread() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let (client, end) = tokio::io::duplex(1 << 20);
+            let (crd, cwr) = tokio::io::split(client);
+            let (srd, swr) = tokio::io::split(end);
+            let wake = Arc::new(Notify::new());
+            let frames = LatestPicture::new(wake.clone());
+            let (status_tx, status) = std::sync::mpsc::channel();
+            let (input, input_rx) = unbounded_channel();
+            let (_keymap, keymap_rx) = tokio::sync::watch::channel("keymap".to_string());
+            let worker = tokio::task::spawn_local(session(
+                crd,
+                cwr,
+                VideoMode::Cpu,
+                frames.clone(),
+                StatusSender::new(status_tx, wake),
+                input_rx,
+                keymap_rx,
+            ));
+            let mut server = FakeServer {
+                rd: Framed::new(srd),
+                wr: Framed::new(swr),
+                status,
+                input,
+                frames,
+                _keymap,
+            };
+            server.handshake(config((320, 240), (320, 240))).await;
+            server.statuses_until(connected).await;
+            worker.abort();
+            assert!(worker.await.unwrap_err().is_cancelled());
+            // The decode thread holds the only other handle to the slot.
+            assert_eq!(Arc::strong_count(&server.frames.slot), 1);
+        });
     }
 
     fn config(stream: (u32, u32), view: (u32, u32)) -> ServerMsg {
