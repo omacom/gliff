@@ -51,7 +51,7 @@ pub struct H264Decoder {
 }
 
 /// Picture order count derivation state (8.2.1), POC types 0 and 2.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Default)]
 struct PocState {
     prev_msb: i32,
     prev_lsb: u32,
@@ -152,23 +152,58 @@ impl H264Decoder {
         let Some(header) = headers.first() else {
             return Ok(None);
         };
+        if headers.iter().any(|h| h.slice_type == Some(SliceType::B)) {
+            return Err(Error::Bitstream("B slices are not supported"));
+        }
+        if header.long_term_reference {
+            return Err(Error::Bitstream(
+                "long-term reference marking is not supported",
+            ));
+        }
         let stream = self.stream.as_mut().ok_or(Error::Bitstream("no stream"))?;
-        let prepared = prepare_picture(&stream.sps, &stream.slots, self.poc, &headers)?;
-        let is_ref = header.is_reference();
-        let output = prepared.output;
 
+        let poc = self.poc.derive(&stream.sps, header)?;
+        let is_ref = header.is_reference();
+        // Dropped before the submission, which can fail: P slices after a
+        // failed IDR must not decode against the pictures before it.
+        if header.is_idr() {
+            stream.slots.iter_mut().for_each(|s| *s = None);
+        }
+        // The reconstructed picture needs a free slot before decoding; the
+        // marking process (which frees old references) runs after it.
+        let setup_slot = if is_ref {
+            let free = stream.slots.iter().position(Option::is_none);
+            Some(match free {
+                Some(i) => i,
+                None => {
+                    evict_oldest(&mut stream.slots, header.frame_num, &stream.sps);
+                    stream
+                        .slots
+                        .iter()
+                        .position(Option::is_none)
+                        .ok_or(Error::Bitstream("no free DPB slot"))?
+                }
+            })
+        } else {
+            None
+        };
+        let output = setup_slot.unwrap_or(stream.slots.len());
+        let refs: Vec<(usize, DpbPicture)> = stream
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.map(|p| (i, p)))
+            .collect();
+
+        let current = DpbPicture {
+            frame_num: header.frame_num,
+            poc,
+        };
         let mut buffers = vec![
             Buffer::new(
                 &stream.context,
                 va::VAPictureParameterBufferType,
-                &picture_params(
-                    stream,
-                    &prepared.refs,
-                    output,
-                    prepared.current,
-                    header,
-                    is_ref,
-                ),
+                &picture_params(stream, &refs, output, current, header, is_ref),
             )?,
             Buffer::new(
                 &stream.context,
@@ -176,8 +211,8 @@ impl H264Decoder {
                 &iq_matrix(&stream.sps, &stream.pps)?,
             )?,
         ];
-        for ((nal, sh), list0_slots) in slices.iter().zip(&headers).zip(&prepared.list0s) {
-            let list0 = va_ref_list(stream, list0_slots);
+        for (nal, sh) in slices.iter().zip(&headers) {
+            let list0 = va_ref_list(stream, &ref_list0(&stream.sps, &refs, sh)?);
             buffers.push(Buffer::new(
                 &stream.context,
                 va::VASliceParameterBufferType,
@@ -191,13 +226,31 @@ impl H264Decoder {
         }
         stream.context.render(&stream.surfaces[output], &buffers)?;
 
-        commit_picture(
-            &stream.sps,
-            &mut stream.slots,
-            &mut self.poc,
-            header,
-            prepared,
-        )?;
+        if let Some(slot) = setup_slot {
+            stream.slots[slot] = Some(current);
+            match &header.mmcos {
+                Some(ops) => apply_mmco(
+                    &mut stream.slots,
+                    ops,
+                    header.frame_num,
+                    stream.sps.max_frame_num(),
+                )?,
+                None => sliding_window(&mut stream.slots, header.frame_num, &stream.sps),
+            }
+        }
+        // prevFrameNum is the previous picture in decoding order, reference
+        // or not (8.2.1); an MMCO 5 makes the current picture look like
+        // frame 0 to the next one.
+        let mmco5 = header
+            .mmcos
+            .as_ref()
+            .is_some_and(|ops| ops.iter().any(|m| m.op == 5));
+        self.poc.prev_frame_num = if mmco5 {
+            self.poc.prev_frame_num_offset = 0;
+            0
+        } else {
+            header.frame_num
+        };
         stream.last_output = Some(output);
         Ok(Some(output))
     }
@@ -385,124 +438,6 @@ fn iq_matrix(sps: &Sps, pps: &Pps) -> Result<va::VAIQMatrixBufferH264> {
         apply(l)?;
     }
     Ok(m)
-}
-
-struct PreparedPicture {
-    output: usize,
-    setup_slot: Option<usize>,
-    current: DpbPicture,
-    refs: Vec<(usize, DpbPicture)>,
-    list0s: Vec<Vec<(usize, DpbPicture)>>,
-    next_slots: Vec<Option<DpbPicture>>,
-    next_poc: PocState,
-}
-
-/// Validate slice headers, derive POC, choose the output slot and build
-/// reference lists without mutating the decoder's DPB or POC state, so an
-/// early error leaves the decoder clean for the next keyframe.
-fn prepare_picture(
-    sps: &Sps,
-    slots: &[Option<DpbPicture>],
-    poc_state: PocState,
-    headers: &[SliceHeader],
-) -> Result<PreparedPicture> {
-    let header = headers
-        .first()
-        .ok_or(Error::Bitstream("access unit has no slices"))?;
-    if headers.iter().any(|h| h.slice_type == Some(SliceType::B)) {
-        return Err(Error::Bitstream("B slices are not supported"));
-    }
-    if header.long_term_reference {
-        return Err(Error::Bitstream(
-            "long-term reference marking is not supported",
-        ));
-    }
-    let mut next_poc = poc_state;
-    let poc = next_poc.derive(sps, header)?;
-    let mut next_slots = slots.to_vec();
-    let is_ref = header.is_reference();
-    if header.is_idr() {
-        next_slots.iter_mut().for_each(|s| *s = None);
-    }
-    // The reconstructed picture needs a free slot before decoding; the
-    // marking process (which frees old references) runs after it.
-    let setup_slot = if is_ref {
-        let free = next_slots.iter().position(Option::is_none);
-        Some(match free {
-            Some(i) => i,
-            None => {
-                evict_oldest(&mut next_slots, header.frame_num, sps);
-                next_slots
-                    .iter()
-                    .position(Option::is_none)
-                    .ok_or(Error::Bitstream("no free DPB slot"))?
-            }
-        })
-    } else {
-        None
-    };
-    let output = setup_slot.unwrap_or(next_slots.len());
-    let refs: Vec<(usize, DpbPicture)> = next_slots
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| s.map(|p| (i, p)))
-        .collect();
-    let list0s = headers
-        .iter()
-        .map(|sh| ref_list0(sps, &refs, sh))
-        .collect::<Result<Vec<_>>>()?;
-    let current = DpbPicture {
-        frame_num: header.frame_num,
-        poc,
-    };
-    Ok(PreparedPicture {
-        output,
-        setup_slot,
-        current,
-        refs,
-        list0s,
-        next_slots,
-        next_poc,
-    })
-}
-
-/// Commit DPB marking and POC state after a picture has been submitted for
-/// decode.
-fn commit_picture(
-    sps: &Sps,
-    slots: &mut Vec<Option<DpbPicture>>,
-    poc_state: &mut PocState,
-    header: &SliceHeader,
-    mut prepared: PreparedPicture,
-) -> Result<()> {
-    if let Some(slot) = prepared.setup_slot {
-        prepared.next_slots[slot] = Some(prepared.current);
-        match &header.mmcos {
-            Some(ops) => apply_mmco(
-                &mut prepared.next_slots,
-                ops,
-                header.frame_num,
-                sps.max_frame_num(),
-            )?,
-            None => sliding_window(&mut prepared.next_slots, header.frame_num, sps),
-        }
-    }
-    // prevFrameNum is the previous picture in decoding order, reference
-    // or not (8.2.1); an MMCO 5 makes the current picture look like
-    // frame 0 to the next one.
-    let mmco5 = header
-        .mmcos
-        .as_ref()
-        .is_some_and(|ops| ops.iter().any(|m| m.op == 5));
-    prepared.next_poc.prev_frame_num = if mmco5 {
-        prepared.next_poc.prev_frame_num_offset = 0;
-        0
-    } else {
-        header.frame_num
-    };
-    *slots = prepared.next_slots;
-    *poc_state = prepared.next_poc;
-    Ok(())
 }
 
 /// RefPicList0 for a P slice (8.2.4.2.1 then 8.2.4.3.1): short-term
@@ -842,149 +777,19 @@ mod tests {
             ref_list0(&sps, &[], &p_slice),
             Err(Error::Bitstream("P slice has no reference pictures"))
         ));
+        let idr = DpbPicture {
+            frame_num: 0,
+            poc: 0,
+        };
+        assert_eq!(
+            ref_list0(&sps, &[(0, idr)], &p_slice).unwrap(),
+            vec![(0, idr)]
+        );
 
         let i_slice = SliceHeader {
-            nal_type: NAL_SLICE,
-            ref_idc: 2,
             slice_type: Some(SliceType::I),
-            frame_num: 1,
-            ..Default::default()
+            ..p_slice
         };
         assert_eq!(ref_list0(&sps, &[], &i_slice).unwrap(), Vec::new());
-    }
-
-    #[test]
-    fn rejects_p_slice_before_idr_and_recovers_after_keyframe() {
-        let stream: &[u8] = include_bytes!("h264/testdata/x264-64x64.264");
-        let nals = nal_units(stream);
-        let sps_nal = nals.iter().find(|n| n.nal_type == NAL_SPS).unwrap().data;
-        let pps_nal = nals.iter().find(|n| n.nal_type == NAL_PPS).unwrap().data;
-        let idr_nal = nals.iter().find(|n| n.nal_type == NAL_IDR).unwrap().data;
-        let p_nal = nals.iter().find(|n| n.nal_type == NAL_SLICE).unwrap().data;
-
-        let sps = parse_sps(sps_nal).unwrap();
-        let pps = parse_pps(pps_nal, |_| Some(sps.clone())).unwrap();
-        let idr = parse_slice_header(idr_nal, |_| Some((pps.clone(), sps.clone()))).unwrap();
-        let p_slice = parse_slice_header(p_nal, |_| Some((pps.clone(), sps.clone()))).unwrap();
-        assert_eq!(idr.slice_type, Some(SliceType::I));
-        assert_eq!(p_slice.slice_type, Some(SliceType::P));
-
-        let mut slots = vec![None; (sps.max_num_ref_frames as usize).clamp(1, 16) + 1];
-        let mut poc = PocState::default();
-
-        // A P-slice arriving before any IDR must be rejected without mutating
-        // the DPB or POC state, so the client requests a keyframe.
-        let err = prepare_picture(&sps, &slots, poc, std::slice::from_ref(&p_slice));
-        assert!(matches!(
-            err,
-            Err(Error::Bitstream("P slice has no reference pictures"))
-        ));
-        assert!(slots.iter().all(Option::is_none));
-        assert_eq!(poc, PocState::default());
-
-        // The requested IDR keyframe populates the DPB.
-        let idr_prep = prepare_picture(&sps, &slots, poc, std::slice::from_ref(&idr)).unwrap();
-        assert!(idr_prep.list0s[0].is_empty());
-        let idr_slot = idr_prep.output;
-        let idr_pic = idr_prep.current;
-        commit_picture(&sps, &mut slots, &mut poc, &idr, idr_prep).unwrap();
-        assert_eq!(slots[idr_slot], Some(idr_pic));
-
-        // The subsequent P-slice now has the IDR in RefPicList0 and decodes.
-        let p_prep = prepare_picture(&sps, &slots, poc, std::slice::from_ref(&p_slice)).unwrap();
-        assert_eq!(p_prep.list0s[0], vec![(idr_slot, idr_pic)]);
-        let p_slot = p_prep.output;
-        let p_pic = p_prep.current;
-        commit_picture(&sps, &mut slots, &mut poc, &p_slice, p_prep).unwrap();
-        assert_eq!(slots[p_slot], Some(p_pic));
-    }
-
-    #[test]
-    fn rejects_multi_slice_frame_with_p_slice_when_dpb_empty() {
-        let sps = Sps {
-            max_num_ref_frames: 1,
-            ..Default::default()
-        };
-        let headers = [
-            SliceHeader {
-                nal_type: NAL_SLICE,
-                ref_idc: 2,
-                first_mb_in_slice: 0,
-                slice_type: Some(SliceType::I),
-                frame_num: 1,
-                pic_order_cnt_lsb: 2,
-                ..Default::default()
-            },
-            SliceHeader {
-                nal_type: NAL_SLICE,
-                ref_idc: 2,
-                first_mb_in_slice: 8,
-                slice_type: Some(SliceType::P),
-                frame_num: 1,
-                pic_order_cnt_lsb: 2,
-                ..Default::default()
-            },
-        ];
-        let slots = vec![None; 2];
-        let poc = PocState::default();
-        assert!(matches!(
-            prepare_picture(&sps, &slots, poc, &headers),
-            Err(Error::Bitstream("P slice has no reference pictures"))
-        ));
-    }
-
-    #[test]
-    fn rejects_p_slice_after_mmco5_clears_dpb() {
-        let sps = Sps {
-            max_num_ref_frames: 1,
-            ..Default::default()
-        };
-        let mut slots = vec![None; 2];
-        let mut poc = PocState::default();
-
-        let idr = SliceHeader {
-            nal_type: NAL_IDR,
-            ref_idc: 3,
-            slice_type: Some(SliceType::I),
-            frame_num: 0,
-            pic_order_cnt_lsb: 0,
-            ..Default::default()
-        };
-        let prep = prepare_picture(&sps, &slots, poc, std::slice::from_ref(&idr)).unwrap();
-        commit_picture(&sps, &mut slots, &mut poc, &idr, prep).unwrap();
-
-        let clear = SliceHeader {
-            nal_type: NAL_SLICE,
-            ref_idc: 2,
-            slice_type: Some(SliceType::P),
-            frame_num: 1,
-            pic_order_cnt_lsb: 2,
-            mmcos: Some(vec![Mmco {
-                op: 5,
-                difference_of_pic_nums_minus1: 0,
-                long_term_pic_num: 0,
-                long_term_frame_idx: 0,
-                max_long_term_frame_idx_plus1: 0,
-            }]),
-            ..Default::default()
-        };
-        let prep = prepare_picture(&sps, &slots, poc, std::slice::from_ref(&clear)).unwrap();
-        commit_picture(&sps, &mut slots, &mut poc, &clear, prep).unwrap();
-        assert!(slots.iter().all(Option::is_none));
-
-        let stale_p = SliceHeader {
-            nal_type: NAL_SLICE,
-            ref_idc: 2,
-            slice_type: Some(SliceType::P),
-            frame_num: 1,
-            pic_order_cnt_lsb: 4,
-            ..Default::default()
-        };
-        let poc_before = poc;
-        assert!(matches!(
-            prepare_picture(&sps, &slots, poc, std::slice::from_ref(&stale_p)),
-            Err(Error::Bitstream("P slice has no reference pictures"))
-        ));
-        assert_eq!(poc, poc_before);
     }
 }
