@@ -18,7 +18,8 @@ use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{channel, sync_channel, Receiver};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
@@ -31,9 +32,10 @@ use gtk::glib;
 use gtk4 as gtk;
 use libadwaita as adw;
 use net::Frame;
-use net::{Endpoint, Picture, Status, Worker};
+use net::{Endpoint, LatestPicture, Status, StatusSender, Worker};
 use recent::Config;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::Notify;
 
 /// A message plus optional trailing payload, sent from the UI to the worker.
 type OutSender = UnboundedSender<clipboard::ToWorker>;
@@ -170,6 +172,9 @@ struct Session {
     last_error: RefCell<Option<String>>,
     /// Automatic reconnects have given up; selecting the tab tries again.
     gave_up: Cell<bool>,
+    /// Wakes the session's `watch_session` task when the session stops or is
+    /// replaced, so a stalled handshake never holds `App` and `Session` alive.
+    wake: RefCell<Option<Arc<Notify>>>,
     /// Recorded in the config on the first successful connect.
     remembered: Cell<bool>,
     /// The server is streaming: set by its Connected status, cleared when
@@ -219,6 +224,7 @@ impl Session {
             retries: Cell::new(0),
             last_error: RefCell::new(None),
             gave_up: Cell::new(false),
+            wake: RefCell::new(None),
             remembered: Cell::new(false),
             connected: Cell::new(false),
             headless: Cell::new(false),
@@ -1191,9 +1197,13 @@ fn stop_session(ui: &Rc<App>, name: &str) {
     if was_active {
         release_pressed_keys(ui);
     }
-    // Bumping the generation stops its pollers and pending reconnects, and
-    // dropping the sender closes the worker's input, which ends it.
+    // Bumping the generation stops its watcher and pending reconnects,
+    // waking the watcher immediately if the worker is stalled, and dropping
+    // the sender closes the worker's input, which ends it.
     s.generation.set(s.generation.get() + 1);
+    if let Some(wake) = s.wake.borrow_mut().take() {
+        wake.notify_one();
+    }
     s.input_tx.borrow_mut().take();
     ui.transfers.clear_connection(s.conn.get());
     s.last_frame.borrow_mut().take();
@@ -1403,8 +1413,10 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
 /// Start a worker for the session. Each call is a new generation; pollers
 /// and reconnects from an older one stop themselves.
 fn start_session(ui: Rc<App>, s: Rc<Session>) {
-    let (frame_tx, frame_rx) = sync_channel::<Picture>(2);
+    let wake = Arc::new(Notify::new());
+    let frames = LatestPicture::new(wake.clone());
     let (status_tx, status_rx) = channel::<Status>();
+    let status = StatusSender::new(status_tx, wake.clone());
     let (input_tx, input_rx) = unbounded_channel::<clipboard::ToWorker>();
     // Replacing the sender closes the old worker's input, which ends it.
     *s.input_tx.borrow_mut() = Some(input_tx);
@@ -1412,6 +1424,9 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     s.reset_resize();
     let generation = s.generation.get() + 1;
     s.generation.set(generation);
+    if let Some(prev) = s.wake.borrow_mut().replace(wake.clone()) {
+        prev.notify_one();
+    }
     ui.transfers.clear_connection(s.conn.get());
     let conn = ui.connections.get() + 1;
     ui.connections.set(conn);
@@ -1425,23 +1440,25 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let endpoint = s.endpoint.clone();
     let video = gliff_sw::VideoMode::resolve(ui.cli.video.as_deref());
     let keymap = ui.keymap.clone();
+    let frames_worker = frames.clone();
+    let wake_guard = wake.clone();
     std::thread::Builder::new()
         .name("gliff-net".into())
         .spawn(move || {
             Worker {
                 endpoint,
                 video,
-                frames: frame_tx,
-                status: status_tx,
+                frames: frames_worker,
+                status,
                 input: input_rx,
                 keymap,
             }
             .run();
+            wake_guard.notify_one();
         })
         .expect("spawn network thread");
 
-    poll_frames(ui.clone(), s.clone(), frame_rx, generation);
-    poll_status(ui, s, status_rx, generation);
+    watch_session(ui, s, frames, status_rx, wake, generation);
 }
 
 const MAX_RETRIES: u32 = 5;
@@ -1515,44 +1532,56 @@ fn reconnect_status(error: Option<&str>, attempt: u32) -> String {
     }
 }
 
-/// Pull decoded frames on the GTK main loop, latest-wins. The shown session
-/// paints them; every session keeps its latest for when its tab is shown.
-fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u64) {
-    glib::timeout_add_local(Duration::from_millis(8), move || {
-        if s.generation.get() != generation {
-            return glib::ControlFlow::Break;
-        }
-        let mut latest = None;
+/// Event-driven wakeup on the GTK main loop: paints the latest decoded frame
+/// and processes every status update immediately when notified by the worker
+/// or decode thread, with no polling timers.
+fn watch_session(
+    ui: Rc<App>,
+    s: Rc<Session>,
+    frames: LatestPicture,
+    status_rx: Receiver<Status>,
+    wake: Arc<Notify>,
+    generation: u64,
+) {
+    glib::MainContext::default().spawn_local(async move {
         loop {
-            match rx.try_recv() {
-                Ok(f) => latest = Some(f),
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                // The worker ended; stop this per-session timer so it does not
-                // accumulate across reconnects.
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return glib::ControlFlow::Break
-                }
+            if s.generation.get() != generation {
+                break;
             }
-        }
-        if let Some(p) = latest {
-            match frame_texture(p.frame) {
-                Ok(texture) => {
-                    // Geometry follows the frame that really paints, so the
-                    // pointer never maps against a picture that is not on
-                    // screen (a newer config, or a failed import).
-                    s.stream_size.set(p.stream);
-                    s.stream_view.set(p.view);
-                    s.stream_scale.set((p.scale_milli.max(1) as f32) / 1000.0);
-                    if is_active(&ui, &s) {
-                        ui.frame
-                            .set_frame(texture.clone(), device_scale(&ui), p.view);
+            wake.notified().await;
+            if s.generation.get() != generation {
+                break;
+            }
+            if let Some(p) = frames.take() {
+                match frame_texture(p.frame) {
+                    Ok(texture) => {
+                        // Geometry follows the frame that really paints, so
+                        // the pointer never maps against a picture that is
+                        // not on screen (a newer config, or a failed import).
+                        s.stream_size.set(p.stream);
+                        s.stream_view.set(p.view);
+                        s.stream_scale.set((p.scale_milli.max(1) as f32) / 1000.0);
+                        if is_active(&ui, &s) {
+                            ui.frame
+                                .set_frame(texture.clone(), device_scale(&ui), p.view);
+                        }
+                        *s.last_frame.borrow_mut() = Some((texture, p.view));
                     }
-                    *s.last_frame.borrow_mut() = Some((texture, p.view));
+                    Err(e) => tracing::warn!(error = %e, "frame texture import failed"),
                 }
-                Err(e) => tracing::warn!(error = %e, "frame texture import failed"),
+            }
+            loop {
+                match status_rx.try_recv() {
+                    Ok(status) => {
+                        if !handle_status(&ui, &s, status, generation) {
+                            return;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                }
             }
         }
-        glib::ControlFlow::Continue
     });
 }
 
@@ -1601,166 +1630,161 @@ fn dmabuf_texture(f: DisplayFrame) -> Result<gdk::Texture, glib::Error> {
     }
 }
 
-fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u64) {
-    glib::timeout_add_local(Duration::from_millis(100), move || {
-        if s.generation.get() != generation {
-            return glib::ControlFlow::Break;
-        }
-        while let Ok(status) = rx.try_recv() {
-            match status {
-                // Pointer-mapping geometry (stream_size/view/scale) is not
-                // read from the config: it follows each decoded frame, so a
-                // new config never remaps clicks against the old picture.
-                Status::Connected {
-                    video,
-                    view_width,
-                    view_height,
-                    fps_cap,
-                    headless,
-                } => {
-                    s.server_view.set((view_width, view_height));
-                    s.fps_cap.set(fps_cap);
-                    s.headless.set(headless);
-                    s.resize_requested.set((0, 0));
-                    s.last_error.borrow_mut().take();
-                    s.retries.set(0);
-                    s.gave_up.set(false);
-                    if !s.connected.replace(true) {
-                        refresh_tabs(&ui);
-                        send_locks(&ui, &s);
-                        sync_capture(&ui);
-                    }
-                    set_status(&ui, &s, "");
-                    // Visible before the first per-second stats arrive.
-                    set_stats(&ui, &s, &video);
-                    remember_machine(&ui, &s);
-                    // A fresh server starts at its own default size; a
-                    // reconnect must bring it back to the window. The gate
-                    // compares against the view, so a server-chosen
-                    // reduced-resolution stream never triggers one. A
-                    // background session is resized when it is shown.
-                    if is_active(&ui, &s) {
-                        request_resize(&ui);
-                        if headless && !ui.cli.show_local_pointer && s.cursor.borrow().is_none() {
-                            let cursor = hidden_cursor();
-                            ui.video.set_cursor(Some(&cursor));
-                            *s.cursor.borrow_mut() = Some(cursor);
-                        }
-                    }
-                }
-                Status::Stats {
-                    fps,
-                    mbit,
-                    decode_ms,
-                    video,
-                } => {
-                    let (sw, sh) = s.stream_size.get();
-                    let (vw, vh) = s.stream_view.get();
-                    let stream = if (sw, sh) == (vw, vh) {
-                        format!("{sw}x{sh}")
-                    } else {
-                        format!("{sw}x{sh} → {vw}x{vh}")
-                    };
-                    let cap = s.fps_cap.get();
-                    set_stats(
-                        &ui,
-                        &s,
-                        &format!(
-                            "{video}  {fps:.0} fps  {mbit:.1} Mbit/s  decode {decode_ms:.1} ms  {stream} @{cap}"
-                        ),
-                    );
-                }
-                Status::Cursor(latest) => {
-                    if let Some(shape) = latest.take() {
-                        set_remote_cursor(
-                            &ui,
-                            &s,
-                            CursorImage {
-                                width: shape.width,
-                                height: shape.height,
-                                hot_x: shape.hot_x,
-                                hot_y: shape.hot_y,
-                                argb: &shape.argb,
-                            },
-                        )
-                    }
-                }
-                // Only the shown machine may take over the local clipboard.
-                Status::ClipboardOffer {
-                    serial,
-                    mime_types,
-                    files,
-                } => {
-                    if let Some(tx) = s.input_tx.borrow().as_ref() {
-                        let _ = tx.send(clipboard::ToWorker::SawServerOffer(serial));
-                        if !ui.cli.no_clipboard && is_active(&ui, &s) {
-                            clipboard_ui::set_remote_offer(tx, serial, mime_types, files);
-                        }
-                    }
-                }
-                Status::ClipboardRead {
-                    mime_type,
-                    generation,
-                    reply,
-                } => {
-                    let shown_by = ui.clone();
-                    serve_local_read(
-                        &s,
-                        ui.cli.no_clipboard,
-                        mime_type,
-                        generation,
-                        reply,
-                        move || (active(&shown_by), shown_by.local_clipboard.borrow().clone()),
-                    );
-                }
-                Status::ClipboardTransfer { id, progress } => {
-                    let conn = s.conn.get();
-                    let cancel_via = s.clone();
-                    ui.transfers.update(conn, id, &progress, move |id| {
-                        // After a reconnect the id belongs to another job.
-                        if cancel_via.conn.get() != conn {
-                            return;
-                        }
-                        if let Some(tx) = cancel_via.input_tx.borrow().clone() {
-                            let _ = tx.send(clipboard::ToWorker::CancelTransfer(id));
-                        }
-                    });
-                }
-                Status::Error(e) => {
-                    tracing::error!(machine = %s.name, error = %e, "connection failed");
-                    show_disconnected(&ui, &s);
-                    schedule_reconnect(ui.clone(), s.clone(), generation, Some(&e));
-                    return glib::ControlFlow::Break;
-                }
-                Status::Incompatible(message) => {
-                    *s.last_error.borrow_mut() = Some(message.clone());
-                    tracing::error!(machine = %s.name, error = %message, "incompatible server");
-                    set_status(&ui, &s, &message);
-                    show_disconnected(&ui, &s);
-                    give_up(&ui, &s);
-                    return glib::ControlFlow::Break;
-                }
-                Status::EndedByHost(message) => {
-                    s.last_error.borrow_mut().take();
-                    tracing::info!(machine = %s.name, %message, "session ended by the host");
-                    set_status(
-                        &ui,
-                        &s,
-                        "Disconnected by the host. Click the tab to reconnect.",
-                    );
-                    show_disconnected(&ui, &s);
-                    give_up(&ui, &s);
-                    return glib::ControlFlow::Break;
-                }
-                Status::Closed => {
-                    show_disconnected(&ui, &s);
-                    schedule_reconnect(ui.clone(), s.clone(), generation, None);
-                    return glib::ControlFlow::Break;
+/// Process one status update from the network worker. Returns false when the
+/// session has ended and `watch_session` should stop.
+fn handle_status(ui: &Rc<App>, s: &Rc<Session>, status: Status, generation: u64) -> bool {
+    match status {
+        // Pointer-mapping geometry (stream_size/view/scale) is not
+        // read from the config: it follows each decoded frame, so a
+        // new config never remaps clicks against the old picture.
+        Status::Connected {
+            video,
+            view_width,
+            view_height,
+            fps_cap,
+            headless,
+        } => {
+            s.server_view.set((view_width, view_height));
+            s.fps_cap.set(fps_cap);
+            s.headless.set(headless);
+            s.resize_requested.set((0, 0));
+            s.last_error.borrow_mut().take();
+            s.retries.set(0);
+            s.gave_up.set(false);
+            if !s.connected.replace(true) {
+                refresh_tabs(ui);
+                send_locks(ui, s);
+                sync_capture(ui);
+            }
+            set_status(ui, s, "");
+            // Visible before the first per-second stats arrive.
+            set_stats(ui, s, &video);
+            remember_machine(ui, s);
+            // A fresh server starts at its own default size; a
+            // reconnect must bring it back to the window. The gate
+            // compares against the view, so a server-chosen
+            // reduced-resolution stream never triggers one. A
+            // background session is resized when it is shown.
+            if is_active(ui, s) {
+                request_resize(ui);
+                if headless && !ui.cli.show_local_pointer && s.cursor.borrow().is_none() {
+                    let cursor = hidden_cursor();
+                    ui.video.set_cursor(Some(&cursor));
+                    *s.cursor.borrow_mut() = Some(cursor);
                 }
             }
         }
-        glib::ControlFlow::Continue
-    });
+        Status::Stats {
+            fps,
+            mbit,
+            decode_ms,
+            video,
+        } => {
+            let (sw, sh) = s.stream_size.get();
+            let (vw, vh) = s.stream_view.get();
+            let stream = if (sw, sh) == (vw, vh) {
+                format!("{sw}x{sh}")
+            } else {
+                format!("{sw}x{sh} → {vw}x{vh}")
+            };
+            let cap = s.fps_cap.get();
+            set_stats(
+                ui,
+                s,
+                &format!(
+                    "{video}  {fps:.0} fps  {mbit:.1} Mbit/s  decode {decode_ms:.1} ms  {stream} @{cap}"
+                ),
+            );
+        }
+        Status::Cursor(latest) => {
+            if let Some(shape) = latest.take() {
+                set_remote_cursor(
+                    ui,
+                    s,
+                    CursorImage {
+                        width: shape.width,
+                        height: shape.height,
+                        hot_x: shape.hot_x,
+                        hot_y: shape.hot_y,
+                        argb: &shape.argb,
+                    },
+                )
+            }
+        }
+        // Only the shown machine may take over the local clipboard.
+        Status::ClipboardOffer {
+            serial,
+            mime_types,
+            files,
+        } => {
+            if let Some(tx) = s.input_tx.borrow().as_ref() {
+                let _ = tx.send(clipboard::ToWorker::SawServerOffer(serial));
+                if !ui.cli.no_clipboard && is_active(ui, s) {
+                    clipboard_ui::set_remote_offer(tx, serial, mime_types, files);
+                }
+            }
+        }
+        Status::ClipboardRead {
+            mime_type,
+            generation,
+            reply,
+        } => {
+            let shown_by = ui.clone();
+            serve_local_read(
+                s,
+                ui.cli.no_clipboard,
+                mime_type,
+                generation,
+                reply,
+                move || (active(&shown_by), shown_by.local_clipboard.borrow().clone()),
+            );
+        }
+        Status::ClipboardTransfer { id, progress } => {
+            let conn = s.conn.get();
+            let cancel_via = s.clone();
+            ui.transfers.update(conn, id, &progress, move |id| {
+                // After a reconnect the id belongs to another job.
+                if cancel_via.conn.get() != conn {
+                    return;
+                }
+                if let Some(tx) = cancel_via.input_tx.borrow().clone() {
+                    let _ = tx.send(clipboard::ToWorker::CancelTransfer(id));
+                }
+            });
+        }
+        Status::Error(e) => {
+            tracing::error!(machine = %s.name, error = %e, "connection failed");
+            show_disconnected(ui, s);
+            schedule_reconnect(ui.clone(), s.clone(), generation, Some(&e));
+            return false;
+        }
+        Status::Incompatible(message) => {
+            *s.last_error.borrow_mut() = Some(message.clone());
+            tracing::error!(machine = %s.name, error = %message, "incompatible server");
+            set_status(ui, s, &message);
+            show_disconnected(ui, s);
+            give_up(ui, s);
+            return false;
+        }
+        Status::EndedByHost(message) => {
+            s.last_error.borrow_mut().take();
+            tracing::info!(machine = %s.name, %message, "session ended by the host");
+            set_status(
+                ui,
+                s,
+                "Disconnected by the host. Click the tab to reconnect.",
+            );
+            show_disconnected(ui, s);
+            give_up(ui, s);
+            return false;
+        }
+        Status::Closed => {
+            show_disconnected(ui, s);
+            schedule_reconnect(ui.clone(), s.clone(), generation, None);
+            return false;
+        }
+    }
+    true
 }
 
 /// Show the remote cursor as the video widget's own cursor, so the local

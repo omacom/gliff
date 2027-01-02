@@ -20,7 +20,6 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::Sender as StdSender;
 
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, OnceCell};
@@ -33,7 +32,7 @@ use gliff_transport::clipboard::files::{
 use gliff_transport::clipboard::progress::{describe_files, describe_mime, Jobs};
 use gliff_transport::clipboard::{Event, TransferError, Transfers};
 
-use crate::net::Status;
+use crate::net::{Status, StatusSender};
 
 /// What the UI thread sends the worker.
 pub enum ToWorker {
@@ -79,7 +78,7 @@ struct RemoteOffer {
 pub struct Bridge {
     transfers: Transfers,
     jobs: Jobs,
-    status: StdSender<Status>,
+    status: StatusSender,
     /// None while no local selection is offered: before the first one and
     /// after a revocation. Serial zero is a valid wire value, so it must not
     /// stand in for an absent offer. Shared with file opens in flight, which
@@ -96,7 +95,7 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub fn new(transfers: Transfers, status: StdSender<Status>) -> Self {
+    pub fn new(transfers: Transfers, status: StatusSender) -> Self {
         let report_to = status.clone();
         Self {
             transfers,
@@ -320,6 +319,11 @@ mod tests {
     use super::*;
     use gliff_transport::clipboard::{outbound_channel, Side};
 
+    fn status_channel() -> (StatusSender, std::sync::mpsc::Receiver<Status>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (StatusSender::unwatched(tx), rx)
+    }
+
     #[test]
     fn a_request_before_any_local_offer_is_refused() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -328,7 +332,7 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async {
             let (out, mut rx) = outbound_channel();
-            let (status_tx, status_rx) = std::sync::mpsc::channel();
+            let (status_tx, status_rx) = status_channel();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
             for (id, item) in [
                 (2, ClipboardItem::Mime("text/plain".into())),
@@ -360,7 +364,7 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async {
             let (out, mut rx) = outbound_channel();
-            let (status_tx, status_rx) = std::sync::mpsc::channel();
+            let (status_tx, status_rx) = status_channel();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
             for (serial, offered, requested, allowed) in [
                 (1, "text/plain", "text/uri-list", false),
@@ -417,7 +421,7 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async {
             let (out, mut rx) = outbound_channel();
-            let (status_tx, status_rx) = std::sync::mpsc::channel();
+            let (status_tx, status_rx) = status_channel();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
             bridge.on_ui(ToWorker::LocalOffer {
                 mime_types: vec!["text/plain".into()],
@@ -461,7 +465,7 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async {
             let (out, mut rx) = outbound_channel();
-            let (status_tx, status_rx) = std::sync::mpsc::channel();
+            let (status_tx, status_rx) = status_channel();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
             bridge.on_ui(ToWorker::LocalOffer {
                 mime_types: vec!["text/plain".into()],
@@ -538,7 +542,7 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async {
             let (out, mut rx) = outbound_channel();
-            let (status_tx, _status_rx) = std::sync::mpsc::channel();
+            let (status_tx, _status_rx) = status_channel();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
             offer_file(&bridge);
             let offered = rx.recv().await.unwrap();
@@ -560,7 +564,7 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async {
             let (out, mut rx) = outbound_channel();
-            let (status_tx, _status_rx) = std::sync::mpsc::channel();
+            let (status_tx, _status_rx) = status_channel();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
             offer_file(&bridge);
             let offered = rx.recv().await.unwrap();
@@ -585,7 +589,7 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async {
             let (out, mut rx) = outbound_channel();
-            let (status_tx, _status_rx) = std::sync::mpsc::channel();
+            let (status_tx, _status_rx) = status_channel();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
             offer_file(&bridge);
             let offered = rx.recv().await.unwrap();
@@ -610,7 +614,7 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async {
             let (out, mut rx) = outbound_channel();
-            let (status_tx, status_rx) = std::sync::mpsc::channel();
+            let (status_tx, status_rx) = status_channel();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
             bridge.on_ui(ToWorker::LocalOffer {
                 mime_types: vec!["text/plain".into()],
@@ -654,7 +658,7 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async {
             let (out, mut rx) = outbound_channel();
-            let (status_tx, _status_rx) = std::sync::mpsc::channel();
+            let (status_tx, _status_rx) = status_channel();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
             for serial in 1..=3 {
                 offer_file(&bridge);
