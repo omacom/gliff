@@ -18,7 +18,7 @@ use crate::h264::parser::{
 use crate::surface::{Surface, UsageHint};
 use crate::{Error, Result};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DpbPicture {
     frame_num: u32,
     poc: i32,
@@ -152,7 +152,7 @@ impl H264Decoder {
         let Some(header) = headers.first() else {
             return Ok(None);
         };
-        if header.slice_type == Some(SliceType::B) {
+        if headers.iter().any(|h| h.slice_type == Some(SliceType::B)) {
             return Err(Error::Bitstream("B slices are not supported"));
         }
         if header.long_term_reference {
@@ -164,6 +164,8 @@ impl H264Decoder {
 
         let poc = self.poc.derive(&stream.sps, header)?;
         let is_ref = header.is_reference();
+        // Dropped before the submission, which can fail: P slices after a
+        // failed IDR must not decode against the pictures before it.
         if header.is_idr() {
             stream.slots.iter_mut().for_each(|s| *s = None);
         }
@@ -210,7 +212,7 @@ impl H264Decoder {
             )?,
         ];
         for (nal, sh) in slices.iter().zip(&headers) {
-            let list0 = ref_list0(stream, &refs, sh)?;
+            let list0 = va_ref_list(stream, &ref_list0(&stream.sps, &refs, sh)?);
             buffers.push(Buffer::new(
                 &stream.context,
                 va::VASliceParameterBufferType,
@@ -441,14 +443,14 @@ fn iq_matrix(sps: &Sps, pps: &Pps) -> Result<va::VAIQMatrixBufferH264> {
 /// RefPicList0 for a P slice (8.2.4.2.1 then 8.2.4.3.1): short-term
 /// references by descending PicNum, then the stream's modifications.
 fn ref_list0(
-    stream: &Stream,
+    sps: &Sps,
     refs: &[(usize, DpbPicture)],
     sh: &SliceHeader,
-) -> Result<Vec<va::VAPictureH264>> {
+) -> Result<Vec<(usize, DpbPicture)>> {
     if sh.slice_type != Some(SliceType::P) {
         return Ok(Vec::new());
     }
-    let max_frame_num = stream.sps.max_frame_num() as i64;
+    let max_frame_num = sps.max_frame_num() as i64;
     let pic_num = |p: &DpbPicture| {
         if p.frame_num > sh.frame_num {
             p.frame_num as i64 - max_frame_num
@@ -483,8 +485,14 @@ fn ref_list0(
         list.insert(index.min(list.len()), entry);
     }
     list.truncate(sh.num_ref_idx_l0_active_minus1 as usize + 1);
-    Ok(list
-        .iter()
+    if list.is_empty() {
+        return Err(Error::Bitstream("P slice has no reference pictures"));
+    }
+    Ok(list)
+}
+
+fn va_ref_list(stream: &Stream, list: &[(usize, DpbPicture)]) -> Vec<va::VAPictureH264> {
+    list.iter()
         .map(|(slot, p)| {
             va_picture(
                 &stream.surfaces[*slot],
@@ -492,7 +500,7 @@ fn ref_list0(
                 va::VA_PICTURE_H264_SHORT_TERM_REFERENCE,
             )
         })
-        .collect())
+        .collect()
 }
 
 fn slice_params(
@@ -750,5 +758,38 @@ mod tests {
         assert_eq!(empty.display_size(), (0, 0));
         assert!(check_stream_size(&empty, (0, 0)).is_err());
         assert!(check_stream_size(&empty, (16, 16)).is_err());
+    }
+
+    #[test]
+    fn rejects_p_slice_with_empty_ref_list() {
+        let sps = Sps {
+            max_num_ref_frames: 1,
+            ..Default::default()
+        };
+        let p_slice = SliceHeader {
+            nal_type: NAL_SLICE,
+            ref_idc: 2,
+            slice_type: Some(SliceType::P),
+            frame_num: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            ref_list0(&sps, &[], &p_slice),
+            Err(Error::Bitstream("P slice has no reference pictures"))
+        ));
+        let idr = DpbPicture {
+            frame_num: 0,
+            poc: 0,
+        };
+        assert_eq!(
+            ref_list0(&sps, &[(0, idr)], &p_slice).unwrap(),
+            vec![(0, idr)]
+        );
+
+        let i_slice = SliceHeader {
+            slice_type: Some(SliceType::I),
+            ..p_slice
+        };
+        assert_eq!(ref_list0(&sps, &[], &i_slice).unwrap(), Vec::new());
     }
 }
